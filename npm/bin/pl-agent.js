@@ -45,6 +45,16 @@ async function download(url, dest) {
   fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
 }
 
+function extract(archive, dir) {
+  const ok = (cmd, args) => spawnSync(cmd, args, { stdio: "inherit" }).status === 0;
+  if (!isWin) return ok("tar", ["-xzf", archive, "-C", dir]);
+  // Use Windows' own bsdtar (reads .zip); a GNU tar from Git Bash on PATH treats "C:" as a host.
+  const sysTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+  if (fs.existsSync(sysTar) && ok(sysTar, ["-xf", archive, "-C", dir])) return true;
+  const ps = `Expand-Archive -LiteralPath '${archive.replace(/'/g, "''")}' -DestinationPath '${dir.replace(/'/g, "''")}' -Force`;
+  return ok("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps]);
+}
+
 async function bootstrapUv() {
   const dir = path.join(
     process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"),
@@ -65,10 +75,11 @@ async function bootstrapUv() {
   fs.mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, archive);
   await download(url, tmp);
-  // tar ships with macOS, Linux and Windows 10+ (bsdtar reads .zip too)
-  const r = spawnSync("tar", ["-xf", tmp, "-C", dir], { stdio: "inherit" });
+  if (!extract(tmp, dir)) {
+    fs.rmSync(tmp, { force: true });
+    throw new Error("could not extract uv archive");
+  }
   fs.rmSync(tmp, { force: true });
-  if (r.status !== 0) throw new Error("could not extract uv archive");
   // archives contain either the binaries or a uv-<target>/ folder
   const nested = path.join(dir, `uv-${target}`);
   if (fs.existsSync(nested)) {
