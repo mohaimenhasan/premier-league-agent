@@ -119,3 +119,15 @@ def test_history_carries_only_final_turns(monkeypatch):
     a.ask("and again?")
     msgs = p.calls[1][0]
     assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
+
+
+def test_invented_override_arguments_are_dropped(monkeypatch):
+    args = {"team_id": 1, "free_transfers": 0, "bank": 0, "horizon": 3}
+    p = FakeProvider([Reply("", [ToolCall("c1", "plan_transfers", dict(args))]), Reply("ok")])
+    a, calls = make_agent(p, monkeypatch=monkeypatch, results={"plan_transfers": {}})
+    a.ask("plan my transfers, team id 1, next 3 gameweeks")
+    assert calls[0][1] == {"team_id": 1, "horizon": 3}
+    p = FakeProvider([Reply("", [ToolCall("c1", "plan_transfers", dict(args, bank=1.5))]), Reply("ok")])
+    a, calls = make_agent(p, monkeypatch=monkeypatch, results={"plan_transfers": {}})
+    a.ask("team 1, I have 1.5m in the bank")
+    assert calls[0][1]["bank"] == 1.5 and "free_transfers" not in calls[0][1]

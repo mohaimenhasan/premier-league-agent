@@ -39,6 +39,8 @@ class Tool:
     required: list[str]
     fn: Callable[..., dict]
     sources: list[str] = field(default_factory=list)
+    # optional overrides the model should only pass when the user actually said the value
+    user_only: list[str] = field(default_factory=list)
 
     def schema(self) -> dict:
         return {
@@ -98,9 +100,12 @@ def tool(
     params: dict | None = None,
     required: list[str] | None = None,
     sources: list[str] | None = None,
+    user_only: list[str] | None = None,
 ):
     def deco(fn):
-        REGISTRY[name] = Tool(name, description, skill, params or {}, required or [], fn, sources or [])
+        REGISTRY[name] = Tool(
+            name, description, skill, params or {}, required or [], fn, sources or [], user_only or []
+        )
         return fn
 
     return deco

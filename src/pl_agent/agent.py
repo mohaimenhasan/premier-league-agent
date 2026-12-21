@@ -172,6 +172,8 @@ class Agent:
             reply = self.provider.chat(messages, tools, on_token=on_token)
             if not reply.tool_calls:
                 break
+            for call in reply.tool_calls:
+                call.arguments = self._drop_invented_overrides(call.name, call.arguments, question)
             messages.append(reply.message())
             for call in reply.tool_calls:
                 key = call.name + json.dumps(call.arguments, sort_keys=True)
@@ -201,6 +203,23 @@ class Agent:
         self._verify(answer, question, "\n".join(evidence))
         self.history += [{"role": "user", "content": question}, {"role": "assistant", "content": answer.text}]
         return answer
+
+    def _drop_invented_overrides(self, name: str, args: dict, question: str) -> dict:
+        """Small models fill every optional field (e.g. bank=0). Keep override values only if the user said them."""
+        tool = REGISTRY.get(name)
+        if not tool or not tool.user_only or not isinstance(args, dict):
+            return args
+        said = numbers_in(" ".join([question, *(m["content"] for m in self.history if m["role"] == "user")]))
+        out = {}
+        for k, v in args.items():
+            if k in tool.user_only:
+                try:
+                    if float(v) not in said:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            out[k] = v
+        return out
 
     def _verify(self, answer: Answer, question: str, evidence: str) -> None:
         bad = unsupported_numbers(answer.text, evidence)

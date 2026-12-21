@@ -822,13 +822,20 @@ def _names(ctx: Ctx, s: str | None) -> set[int]:
         "team_id": {"type": "integer"},
         "horizon": {"type": "integer", "description": "Gameweeks to plan (1-8, default 5)"},
         "max_transfers_per_gw": {"type": "integer", "description": "Default 2"},
-        "free_transfers": {"type": "integer", "description": "Override the estimate"},
-        "bank": {"type": "number", "description": "Override money in the bank, £m"},
+        "free_transfers": {
+            "type": "integer",
+            "description": "Only if the user states it; otherwise omit (estimated)",
+        },
+        "bank": {
+            "type": "number",
+            "description": "Only if the user states it, £m; otherwise omit (read from FPL)",
+        },
         "wildcard": {"type": "boolean", "description": "Plan as if playing a wildcard now"},
         "keep": {"type": "string", "description": "Comma-separated players to keep"},
         "avoid": {"type": "string", "description": "Comma-separated players to avoid"},
     },
     sources=[SRC],
+    user_only=["free_transfers", "bank"],
 )
 def plan_transfers(
     ctx: Ctx,
@@ -863,7 +870,7 @@ def plan_transfers(
     if bank is not None:
         bank_t = round(bank * 10)
     if free_transfers is not None:
-        ft = free_transfers
+        ft = max(1, min(5, free_transfers))  # FPL always gives at least 1 for the next gameweek
     o = opt.Options(
         horizon_events=model.events,
         free_transfers=ft,
