@@ -76,7 +76,7 @@ PROVIDERS = {
         "Ollama", Settings.base_url, "", (Settings.model,), LOCAL, "runs on your computer, free, no key"
     ),
     "azure": Provider(
-        "Azure OpenAI", "", "", (), MORE, "sign in with Microsoft or use an API key", own_endpoint=True
+        "Azure OpenAI", "", "", (), MORE, "Azure resource or Foundry project", own_endpoint=True
     ),
     "openrouter": Provider(
         "OpenRouter",
@@ -194,6 +194,10 @@ class _NoHiddenInput(Exception):
     pass
 
 
+class _ShowProviders(Exception):
+    """Leave a free-text prompt without treating / as a name, key or address."""
+
+
 def _service(s: Settings) -> str:
     return f"premier-league-agent:{s.config_path.resolve()}"
 
@@ -282,46 +286,58 @@ def _choose_model(provider: Provider, key: str, console: Console) -> str | None:
     if not provider.keys_page and not names:
         console.print(f"Install a model first: ollama pull {Settings.model}")
         return None
-    for model in provider.models:
-        if model in names:
-            return model
-    if not provider.keys_page and len(names) == 1:
-        return names[0]
     if not names:
         console.print("No models available. Check your API account permissions and billing.")
         return None
-    console.print("Our usual pick isn't available on your account, so choose a model.")
-    return _pick_model(names, console)
+    recommended = next((m for m in provider.models if m in names), None)
+    return _pick_model(names, console, recommended=recommended)
 
 
 def _ask_model(provider: Provider, console: Console) -> str | None:
     """For services with no model list: suggest one and let the user type another."""
     default = provider.models[0]
-    console.print(f"{provider.name} doesn't list its models, so we'll use a standard one.")
-    answer = console.input(f"Press Enter for {escape(default)}, or type another model name (q to go back): ")
-    answer = answer.strip()
-    return None if answer.lower() in ("q", "back") else answer or default
-
-
-def _pick_model(names: list[str], console: Console) -> str | None:
-    """A short ranked list where Enter takes the first. Typing words searches the rest."""
-    everything = _rank_models(names)
-    pool = everything
-    console.print("[dim]Fast, low-cost models come first. If you're unsure, take the first one.[/]")
+    console.print(f"{provider.name} doesn't list its models. Here are some suggestions:")
     while True:
-        if len(pool) == 1:
-            return pool[0]
-        shown = pool[:8]
-        for i, name in enumerate(shown, 1):
+        for i, name in enumerate(provider.models, 1):
             console.print(f"  {i}. {name}", markup=False)
+        answer = console.input("Enter for 1, a number or a model name (/ to list, q to go back): ").strip()
+        if answer == "/":
+            continue
+        if answer.lower() in ("q", "back"):
+            return None
+        if answer.isdecimal():
+            if 1 <= int(answer) <= len(provider.models):
+                return provider.models[int(answer) - 1]
+            console.print("Pick a number from the list.")
+            continue
+        return answer or default
+
+
+def _pick_model(names: list[str], console: Console, *, recommended: str | None = None) -> str | None:
+    """A short ranked list where Enter takes the first. Typing words searches the rest."""
+    pool = _rank_models(names)
+    if recommended is not None and recommended in pool:
+        pool.remove(recommended)
+        pool.insert(0, recommended)
+    everything = list(dict.fromkeys([*pool, *names]))
+    expanded = False
+    console.print("\n[bold]Choose a model[/]  [dim]Press Enter to accept the first option.[/]")
+    while True:
+        shown = pool if expanded else pool[:8]
+        for i, name in enumerate(shown, 1):
+            note = "  (recommended)" if name == recommended else ""
+            console.print(f"  {i}. {name}{note}", markup=False)
         more = len(pool) - len(shown)
-        search = f", or type a word to search {more} more" if more else ""
-        answer = console.input(f"Press Enter for 1, type a number{search} (q to go back): ").strip().lower()
+        search = f"search {more} more" if more else "search by name"
+        answer = console.input(f"Number or {search} (/ for all, q to go back): ").strip().lower()
+        if answer == "/":
+            pool, expanded = everything, True
+            continue
         if answer in ("q", "back"):
             return None
         if not answer:
             return shown[0]
-        if answer.isdigit():
+        if answer.isdecimal():
             if 1 <= int(answer) <= len(shown):
                 return shown[int(answer) - 1]
             console.print("Pick a number from the list.")
@@ -331,7 +347,7 @@ def _pick_model(names: list[str], console: Console) -> str | None:
         if exact:
             return exact[0]
         if hits:
-            pool = hits
+            pool, expanded = hits, False
         else:
             console.print("Nothing matches that. Try a different word.")
 
@@ -390,6 +406,8 @@ def _prompt_key(console: Console, prompt: str) -> str:
     """Hidden entry that retries on anything that can't be a key. Empty means skip or go back."""
     while True:
         key = _read_key(prompt)
+        if key == "/":
+            raise _ShowProviders
         if not key or _plausible_key(key):
             return key
         console.print("That doesn't look like an API key. Copy only the key and try again.")
@@ -413,6 +431,8 @@ def _ask_name(console: Console, label: str, suggested: str) -> str | None:
     while True:
         hint = f"Enter for {escape(suggested)}" if suggested else "Enter to go back"
         name = console.input(f"{label} ({hint}): ").strip() or suggested
+        if name == "/":
+            raise _ShowProviders
         if not name:
             return None
         if name.isprintable() and not any(c.isspace() for c in name) and len(name) <= 200:
@@ -438,13 +458,17 @@ def _azure_target(console: Console) -> tuple[str, str, str] | None:
             "  2. I have an API key      [dim]Use an endpoint or project address[/]"
         )
         choice = console.input("Your choice (Enter to go back): ").strip().lower()
+        if choice == "/":
+            raise _ShowProviders
         if not choice or choice in ("q", "back"):
             return None
         if choice in ("2", "key", "api key"):
             return _guided_endpoint(console, azure=True)
         if choice in ("1", "sign in", "microsoft"):
             try:
-                return azure_auth.sign_in(console)
+                target = azure_auth.sign_in(console)
+                if target:
+                    return target
             except azure_auth.AzureLoginError as exc:
                 console.print(str(exc), markup=False)
         else:
@@ -475,10 +499,15 @@ def _guided_endpoint(console: Console, *, azure: bool) -> tuple[str, str, str] |
     console.print(f"\n[bold]Step 1 of 3: address[/]  [dim]{hint}[/]")
     while True:
         text = console.input("Address (Enter to go back): ").strip()
+        if text == "/":
+            raise _ShowProviders
         if not text:
             return None
         try:
             url, suggested = _parse_endpoint(text, azure=azure)
+            if not azure and azure_endpoint(url):
+                azure = True
+                console.print("Azure detected. Use your resource key and deployment name.")
             break
         except ValueError as exc:
             console.print(f"{exc} Example: {example}", markup=False)
@@ -576,8 +605,9 @@ def login(s: Settings, console: Console, *, session: bool, provider: str | None 
         return False
 
 
-def _print_menu(console: Console, choices: dict[str, str]) -> None:
-    console.print("\n[bold]Choose your AI[/]  [dim]Type a number or a name, like groq.[/]")
+def _print_menu(console: Console, choices: dict[str, str], *, key_only: bool) -> None:
+    heading = "Choose an API key provider" if key_only else "All providers"
+    console.print(f"\n[bold]{heading}[/]  [dim]Type a number or a name, like groq.[/]")
     width = max(len(PROVIDERS[name].name) for name in choices.values())
     group = ""
     for number, name in choices.items():
@@ -601,7 +631,7 @@ def _match_provider(choice: str, choices: dict[str, str], console: Console) -> s
     )
     hits: list[str] = []
     for tier in tiers if len(choice) >= 2 else ():
-        hits = [key for key, provider in PROVIDERS.items() if tier(key, provider)]
+        hits = [key for key in choices.values() if tier(key, PROVIDERS[key])]
         if hits:
             break
     if len(hits) == 1:
@@ -613,6 +643,32 @@ def _match_provider(choice: str, choices: dict[str, str], console: Console) -> s
     return None
 
 
+LOGIN_MENU = """
+[bold]Choose your AI[/]
+  [bold]1. Log in with an API key[/]       [dim]OpenAI, Claude, Gemini, Groq and more[/]
+  [bold]2. Log in with a cloud provider[/] [dim]Sign in with Microsoft for Azure OpenAI[/]
+  [bold]3. Bring your own API key[/]       [dim]Use a custom endpoint or gateway[/]
+  [bold]4. Run locally[/]                  [dim]Ollama on this computer, no key needed[/]
+
+[dim]Type a number, a provider name or / for all providers.[/]"""
+
+
+def _connection(console: Console, name: str, *, key_only: bool) -> tuple[str, str, str] | None:
+    provider = PROVIDERS[name]
+    if name == "azure" and not key_only:
+        return _azure_target(console)
+    if provider.own_endpoint:
+        return _guided_endpoint(console, azure=name == "azure")
+    key = "ollama"
+    if provider.keys_page:
+        key = _ask_key(console, provider)
+        if not key:
+            return None
+        console.print(f"Checking {provider.name}...")
+    model = _choose_model(provider, key, console)
+    return (provider.url, key, model) if model else None
+
+
 def _login(s: Settings, console: Console, *, session: bool, preselect: str | None = None) -> bool:
     overrides = [k for k in ("PL_AGENT_API_KEY", "PL_AGENT_BASE_URL", "PL_AGENT_MODEL") if os.getenv(k)]
     if overrides:
@@ -620,38 +676,56 @@ def _login(s: Settings, console: Console, *, session: bool, preselect: str | Non
         return False
     console.print("[bold]Welcome to Premier League Agent[/]")
     console.print(
-        "Sign in with Microsoft for Azure, use an API key, or run a local model for free. Cloud providers receive "
-        "your questions and football data. API usage may cost extra even if you pay for a chat subscription."
+        "Cloud providers receive your questions and football data. API usage may cost extra "
+        "even if you pay for a chat subscription."
     )
-    choices = {str(i): name for i, name in enumerate(PROVIDERS, 1)}
+    all_choices = {str(i): name for i, name in enumerate(PROVIDERS, 1)}
+    keyed = [name for name, p in PROVIDERS.items() if p.keys_page or name == "azure"]
+    key_choices = {str(i): name for i, name in enumerate(keyed, 1)}
+    menu = "home"
     pending = preselect
     while True:
-        if pending is None:
-            _print_menu(console, choices)
+        choices = key_choices if menu == "key" else all_choices
+        if pending is not None:
+            choice, pending = pending.strip().lower(), None
+        elif menu == "home":
+            console.print(LOGIN_MENU)
             choice = console.input("Your choice (Enter to cancel): ").strip().lower()
         else:
-            choice, pending = pending.strip().lower(), None
-        if choice in ("", "q", "quit"):
+            _print_menu(console, choices, key_only=menu == "key")
+            choice = console.input("Your choice (/ for all, Enter to go back): ").strip().lower()
+        if choice == "/":
+            menu = "all"
+            continue
+        if choice in ("", "q", "quit", "back"):
+            if menu != "home":
+                menu = "home"
+                continue
             return False
+        if menu == "home":
+            if choice in ("1", "key", "api key"):
+                menu = "key"
+                continue
+            if choice.isdecimal() and choice not in ("2", "3", "4"):
+                console.print("Choose 1 to 4, or type / for all providers.")
+                continue
+            choice = {"2": "azure", "cloud": "azure", "3": "custom", "4": "ollama", "local": "ollama"}.get(
+                choice, choice
+            )
         name = _match_provider(choice, choices, console)
         if not name:
             continue
+        try:
+            target = _connection(console, name, key_only=menu == "key")
+        except _ShowProviders:
+            menu = "all"
+            continue
+        if target is None:
+            continue
+        url, key, model = target
+        if name == "custom" and azure_endpoint(url):
+            name = "azure"
         provider = PROVIDERS[name]
-        url, key = provider.url, "ollama"
-        if provider.own_endpoint:
-            target = _azure_target(console) if name == "azure" else _guided_endpoint(console, azure=False)
-            if not target:
-                continue
-            url, key, model = target
-        else:
-            if provider.keys_page:
-                key = _ask_key(console, provider)
-                if not key:
-                    continue
-                console.print(f"Checking {provider.name}...")
-            model = _choose_model(provider, key, console)
-            if not model:
-                continue
         if provider.keys_page or provider.own_endpoint:
             console.print(f"Testing the connection with one tiny message to {escape(model)}...")
             if not _check_chat(url, model, key, console, s.azure_reasoning_effort):

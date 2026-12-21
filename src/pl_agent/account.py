@@ -27,11 +27,11 @@ from pl_agent.sources import Data
 FILE = "my-team.json"
 TEAM_ID_HELP = (
     "Open your FPL Points page in a browser. Your team ID is the number after /entry/ in the address. "
-    "For example, in fantasy.premierleague.com/entry/1234567/event/16 it's 1234567."
+    "For example, in fantasy.premierleague.com/en/entry/1234567/event/16 it's 1234567."
 )
 
 _TEAM_ID = re.compile(
-    r"(?:(?<![\w.])(?:https?://)?fantasy\.premierleague\.com/entry/"
+    r"(?:(?<![\w.])(?:https?://)?fantasy\.premierleague\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?entry/"
     r"|\b(?:team|entry|manager|fpl)[ _-]*id\b\s*(?:is\s+|[:=]\s*)?#?"
     r"|\bteam\s+(?:is\s+|#)?(?=\d{5,}|\d+(?:[.,!?]|$)))"
     r"([0-9]{1,10})(?![\w-]|\.[0-9])",

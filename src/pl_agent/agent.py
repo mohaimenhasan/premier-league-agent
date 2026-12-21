@@ -20,7 +20,7 @@ from pl_agent.config import Settings
 from pl_agent.http import HttpCache
 from pl_agent.prompts import system_prompt
 from pl_agent.providers import ChatProvider, ProviderError, Reply
-from pl_agent.router import personal_fpl_question, route
+from pl_agent.router import personal_fpl_question, report_request, route
 from pl_agent.sources import Data
 from pl_agent.tools import REGISTRY, SKILLS, Ctx, run_tool
 
@@ -72,6 +72,7 @@ def compact(result: dict, limit: int) -> str:
 # --------------------------------------------------------------------------- number verification
 
 _NUM = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?")
+_GROUPED = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?!\d|,\d)")
 _SKIP = [
     re.compile(r"\b\d{1,2}:\d{2}\b"),  # times
     re.compile(r"\b(19|20)\d{2}(/\d{2,4})?\b"),  # years, seasons
@@ -90,7 +91,8 @@ def numbers_in(text: str) -> set[float]:
 
 
 def _checkable(answer: str) -> list[str]:
-    text = answer
+    # Only normalize prose: compact JSON evidence can contain arrays like [12,345].
+    text = _GROUPED.sub(lambda m: m[0].replace(",", ""), answer)
     for rx in _SKIP:
         text = rx.sub(" ", text)
     found = []
@@ -121,6 +123,47 @@ REVIEW = """You check answers written by a smaller model. Below are the user's q
 (the only trustworthy data) and the draft answer. These numbers in the draft were not found in the data: {bad}.
 Rewrite the answer so every fact and number comes from the tool results (simple sums or differences of them are fine). \
 Keep it short and keep the useful advice. Output only the final answer."""
+
+
+def _standings(result: dict) -> str:
+    view = result["view"]
+    title = "Premier League" + (f" ({view})" if view != "overall" else "")
+    lines = [
+        f"**{title} {result['season']}**",
+        "",
+        "| # | Club | P | W | D | L | GF | GA | GD | Pts |",
+        "|---:|:---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in result["table"]:
+        lines.append(
+            "| {pos} | {team} | {p} | {w} | {d} | {l} | {gf} | {ga} | {gd:+d} | {pts} |".format(**row)
+        )
+    return "\n".join(lines)
+
+
+def _scorecard(result: dict) -> str:
+    weeks = result["weekly"]
+    lines = [
+        f"**GW{weeks[0]['gw']}-GW{weeks[-1]['gw']}: {result['net_points']} points** after transfer hits "
+        f"({result['average_net_points']:.2f} per week).",
+    ]
+    best = ", ".join(f"GW{gw}" for gw in result["best_gameweeks"])
+    lines.append(f"Best: {best} with {max(w['net'] for w in weeks)} points.")
+    gained = result["places_gained"]
+    if gained is not None:
+        direction = "up" if gained > 0 else "down"
+        change = f"{direction} {abs(gained):,} places" if gained else "unchanged"
+        lines.append(
+            f"Overall rank: {result['rank_before_period']:,} to {result['overall_rank']:,} ({change})."
+        )
+    lines.extend(["", "| GW | Points | Hit cost | Net | Overall rank |", "|---:|---:|---:|---:|---:|"])
+    for row in weeks:
+        rank = f"{row['overall_rank']:,}" if row["overall_rank"] else "-"
+        lines.append(f"| {row['gw']} | {row['points']} | {row['hits']} | {row['net']} | {rank} |")
+    if result["provisional_gameweeks"]:
+        live = ", ".join(f"GW{gw}" for gw in result["provisional_gameweeks"])
+        lines.extend(["", f"{live} is provisional. History ranks can differ from the live profile."])
+    return "\n".join(lines)
 
 
 def make_ctx(s: Settings, data) -> Ctx:
@@ -185,6 +228,11 @@ class Agent:
         )
 
     def ask(self, question: str, stream: bool = False) -> Answer:
+        report = report_request(question)
+        if report and report[0] == "league_table":
+            return self._report(question, *report)
+        if report:
+            self._pending_question = None
         pending = self._pending_question
         supplied_id = account.team_id_from_text(question, reply=bool(pending))
         if (
@@ -202,14 +250,19 @@ class Agent:
                 answer.text = "Enter a positive team ID or your FPL Points page URL. " + answer.text
                 return answer
             question = pending
+            report = report_request(question)
             self._pending_question = None
 
-        personal = bool(pending) or personal_fpl_question(question)
+        personal = bool(pending or report) or personal_fpl_question(question)
         team_id = supplied_id or self.ctx.team_id
         if personal and not team_id:
             return self._ask_team_id(question)
         if personal and supplied_id and not self.ctx.team_id:
             self.ctx.team_id = supplied_id
+
+        if report:
+            name, args = report
+            return self._report(question, name, {**args, "team_id": team_id})
 
         last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
         skills = route(question, last_user)
@@ -273,6 +326,25 @@ class Agent:
 
         answer = Answer(text, used, [], "", steps, skills)
         self._verify(answer, question, "\n".join(evidence))
+        return self._remember(question, answer)
+
+    def _report(self, question: str, name: str, args: dict) -> Answer:
+        # Render factual tables directly: models can skip the tool or omit rows when summarising.
+        skills = ["core", REGISTRY[name].skill]
+        self.on_event("route", {"skills": skills, "tools": [name]})
+        self.on_event("tool_start", {"name": name, "args": args})
+        result = run_tool(self.ctx, name, args)
+        ok = "error" not in result
+        if ok:
+            text = _scorecard(result) if name == "fpl_history" else _standings(result)
+            text += f"\n\n{result['source']} - {result['as_of']}"
+        else:
+            text = f"Couldn't load the report: {result['error']}"
+        self.on_event("tool_end", {"name": name, "ok": ok, "chars": len(text), "preview": text[:200]})
+        used = [{"name": name, "args": args, "ok": ok}]
+        return self._remember(question, Answer(text, tools_used=used, steps=1, skills=skills))
+
+    def _remember(self, question: str, answer: Answer) -> Answer:
         self.history += [{"role": "user", "content": question}, {"role": "assistant", "content": answer.text}]
         return answer
 

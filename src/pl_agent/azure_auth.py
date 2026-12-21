@@ -59,19 +59,21 @@ def _list(*args: str) -> list[dict]:
     return rows
 
 
-def _pick(console: Console, label: str, options: list[str]) -> int | None:
+def _pick(console: Console, label: str, options: list[str], *, auto: bool = True) -> int | None:
     if not options:
         raise AzureLoginError(f"No {label} found. Check your Azure account and permissions.")
-    if len(options) == 1:
+    if auto and len(options) == 1:
         console.print(f"Using {label}: {options[0]}", markup=False)
         return 0
-    console.print(f"\n[bold]Choose a {label}[/]")
-    for number, option in enumerate(options, 1):
-        console.print(f"  {number}. {option}", markup=False)
     while True:
-        answer = console.input("Number (Enter to go back): ").strip()
-        if not answer:
+        console.print(f"\n[bold]Choose a {label}[/]")
+        for number, option in enumerate(options, 1):
+            console.print(f"  {number}. {option}", markup=False)
+        answer = console.input("Number (/ to list again, Enter to go back): ").strip()
+        if answer.lower() in ("", "q", "back"):
             return None
+        if answer == "/":
+            continue
         if answer.isdecimal() and 1 <= int(answer) <= len(options):
             return int(answer) - 1
         console.print(f"Choose a number from 1 to {len(options)}.")
@@ -115,10 +117,17 @@ def sign_in(console: Console) -> tuple[str, str, str] | None:
         "--resource-group",
         group,
     )
-    names = [
-        d["name"] for d in deployments if (d.get("properties") or {}).get("provisioningState") == "Succeeded"
-    ]
-    index = _pick(console, "deployment", names)
+    names = []
+    labels = []
+    for deployment in deployments:
+        props = deployment.get("properties") or {}
+        if props.get("provisioningState") != "Succeeded":
+            continue
+        name = deployment["name"]
+        model = (props.get("model") or {}).get("name")
+        names.append(name)
+        labels.append(f"{name} ({model})" if model and model != name else name)
+    index = _pick(console, "deployment", labels, auto=False)
     if index is None:
         return None
     return url, f"{CLI_PREFIX}{subscription}:{url}", names[index]

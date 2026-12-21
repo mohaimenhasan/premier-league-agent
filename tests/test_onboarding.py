@@ -57,7 +57,7 @@ def test_cloud_login_first_run_and_returning_user(
     monkeypatch.setattr(httpx.Client, "send", respond)
     settings = Settings.load()
     settings.save({"team_id": 55, "max_steps": 4})
-    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{choice}\n/exit\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"1\n{choice}\n1\n/exit\n"))
     assert cli.main(["chat"]) == 0
     assert seen == [("GET", base + "/models"), ("POST", base + "/chat/completions")]
     assert setup_cli == {provider: "private-test-value"}
@@ -95,7 +95,7 @@ def test_custom_endpoint_on_azure_binds_key_to_that_address(setup_cli, monkeypat
         "https://my-res.openai.azure.com/openai/deployments/my-fpl/chat/completions?api-version=2025-01-01"
     )
     monkeypatch.setattr(
-        sys, "stdin", io.StringIO(f"5\n2\nhttp://my-res.openai.azure.com\n{pasted}\n\n/exit\n")
+        sys, "stdin", io.StringIO(f"1\nazure\nhttp://my-res.openai.azure.com\n{pasted}\n\n/exit\n")
     )
     assert cli.main(["chat"]) == 0
     output = capsys.readouterr().out
@@ -139,7 +139,7 @@ def test_custom_local_endpoint_needs_no_key(setup_cli, monkeypatch, capsys):
     monkeypatch.setattr(httpx.Client, "send", respond)
     monkeypatch.setattr(onboarding.getpass, "getpass", lambda prompt: "")
     monkeypatch.setattr(
-        sys, "stdin", io.StringIO("custom\nhttp://localhost:1234/v1/chat/completions\nllama-3.2\n/exit\n")
+        sys, "stdin", io.StringIO("3\nhttp://localhost:1234/v1/chat/completions\nllama-3.2\n/exit\n")
     )
     assert cli.main(["chat"]) == 0
     assert "doesn't list its models" in capsys.readouterr().out
@@ -198,7 +198,7 @@ def test_custom_endpoint_wrong_model_explains_and_saves_nothing(setup_cli, monke
             404, request=request, json={"error": {"code": "DeploymentNotFound"}}
         ),
     )
-    monkeypatch.setattr(sys, "stdin", io.StringIO("5\n2\nhttps://my-res.openai.azure.com\nwrong-name\n\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("3\nhttps://my-res.openai.azure.com\nwrong-name\n\n"))
     assert cli.main(["login"]) == 1
     output = " ".join(capsys.readouterr().out.split())
     assert "my-res.openai.azure.com doesn't recognise that model or address" in output
@@ -214,7 +214,7 @@ def test_invalid_key_not_saved_or_echoed_and_can_choose_local(setup_cli, monkeyp
         return httpx.Response(401, request=request, text="Rejected private-test-value")
 
     monkeypatch.setattr(httpx.Client, "send", respond)
-    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n4\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n1\n\n4\n1\n"))
     assert cli.main(["login"]) == 0
     output = capsys.readouterr().out
     assert "The key was rejected" in output and "private-test-value" not in output
@@ -228,7 +228,7 @@ def test_no_password_store_uses_session_only(setup_cli, monkeypatch, capsys):
     monkeypatch.setattr(onboarding.keyring, "set_password", unavailable)
     monkeypatch.setattr(onboarding, "_choose_model", lambda *args: "test-model")
     monkeypatch.setattr(onboarding, "_check_chat", lambda *args: True)
-    monkeypatch.setattr(sys, "stdin", io.StringIO("2\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n2\n"))
     settings = Settings.load()
     assert onboarding.login(settings, Console(), session=True)
     assert "session only" in capsys.readouterr().out
@@ -262,7 +262,7 @@ def test_unavailable_saved_key_can_be_replaced_interactively(setup_cli, monkeypa
     assert "login" in json.loads(capsys.readouterr().out)["error"]
     monkeypatch.setattr(onboarding, "_choose_model", lambda *args: "test-model")
     monkeypatch.setattr(onboarding, "_check_chat", lambda *args: True)
-    monkeypatch.setattr(sys, "stdin", io.StringIO("3\n/exit\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n3\n/exit\n"))
     assert cli.main(["chat"]) == 0
     assert Settings.load().base_url == GEMINI
     assert setup_cli == {"gemini": "private-test-value"}
@@ -278,11 +278,11 @@ def test_existing_model_override_skips_setup(setup_cli, monkeypatch, capsys):
 
 
 def test_interactive_ask_prompts_until_cancelled(setup_cli, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "stdin", io.StringIO("0\nskip\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("/\n0\nskip\n"))
     args = Namespace(question=["Who should I captain?"], verbose=False, json=False, stream=False)
     assert cli.cmd_ask(Settings.load(), args) == 0
     output = capsys.readouterr().out
-    assert output.count("Team ID or Points URL>") == 2 and "Cancelled" in output
+    assert output.count("Team ID or Points URL>") == 3 and "Cancelled" in output
 
 
 def test_login_with_a_provider_name_skips_the_menu(setup_cli, monkeypatch, capsys):
@@ -292,7 +292,7 @@ def test_login_with_a_provider_name_skips_the_menu(setup_cli, monkeypatch, capsy
         return httpx.Response(200, request=request, json={"data": [{"id": "models/gemini-3.5-flash-lite"}]})
 
     monkeypatch.setattr(httpx.Client, "send", respond)
-    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n"))
     assert cli.main(["login", "gem"]) == 0
     output = capsys.readouterr().out
     assert "Choose your AI" not in output and "Connected to Gemini using gemini-3.5-flash-lite" in output
@@ -300,9 +300,14 @@ def test_login_with_a_provider_name_skips_the_menu(setup_cli, monkeypatch, capsy
 
 
 def test_menu_is_grouped_and_names_that_match_nothing_are_explained(setup_cli, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "stdin", io.StringIO("nonsense\n\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n/\nnonsense\n\n\n"))
     assert cli.main(["login"]) == 1
     output = capsys.readouterr().out
+    assert "Log in with an API key" in output and "Log in with a cloud provider" in output
+    assert "Bring your own API key" in output and "Run locally" in output
+    keyed, all_providers = output.split("All providers", 1)
+    assert "Choose an API key provider" in keyed and "On your computer" not in keyed
+    assert all(p.name in all_providers for p in onboarding.PROVIDERS.values())
     for heading in ("Popular", "On your computer", "More cloud providers", "Anything else"):
         assert heading in output
     assert output.index("Popular") < output.index("On your computer") < output.index("Anything else")
@@ -329,6 +334,27 @@ def test_ambiguous_name_asks_which_one(setup_cli, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO("open\n\n"))
     assert cli.main(["login"]) == 1
     assert "Did you mean OpenAI, OpenRouter?" in capsys.readouterr().out
+
+
+def test_slash_in_chat_runs_commands_locally_even_while_waiting_for_a_team(setup_cli, monkeypatch, capsys):
+    monkeypatch.setenv("PL_AGENT_MODEL", "offline")
+    monkeypatch.setattr(httpx.Client, "send", lambda *a, **kw: pytest.fail("No network for commands"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("How is my team doing?\n/\n2\n/\n\nskip\n/bad\n/exit\n"))
+    assert cli.main(["chat"]) == 0
+    output = capsys.readouterr().out
+    assert output.count("Chat commands") == 3
+    assert all(cmd in output for cmd in cli.CHAT_COMMANDS)
+    assert output.count("offline @") == 2
+    assert "Cancelled" in output and "Unknown command" in output
+
+
+def test_slash_at_hidden_key_prompt_opens_providers_instead_of_sending_key(setup_cli, monkeypatch, capsys):
+    monkeypatch.setattr(onboarding.getpass, "getpass", lambda prompt: "/")
+    monkeypatch.setattr(httpx.Client, "send", lambda *a, **kw: pytest.fail("No API key was provided"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\nopenai\n\n\n"))
+    assert cli.main(["login"]) == 1
+    assert "All providers" in capsys.readouterr().out
+    assert not setup_cli and not Settings.load().config_path.exists()
 
 
 def test_model_picker_ranks_chat_models_and_lets_enter_take_the_first(monkeypatch, capsys):
@@ -361,7 +387,8 @@ def test_long_model_catalog_shows_a_short_list_and_searches_the_rest(monkeypatch
 
     monkeypatch.setattr(console, "input", lambda prompt="": "q")
     assert onboarding._pick_model(names, console) is None
-    monkeypatch.setattr(console, "input", lambda prompt="": "special")
+    answers = iter(["special", "1"])
+    monkeypatch.setattr(console, "input", lambda prompt="": next(answers))
     assert onboarding._pick_model(names, console) == "other/special"
 
 
@@ -376,6 +403,18 @@ def test_service_without_model_list_suggests_a_model_and_lets_you_type_another(m
     for typed, expected in (("", "m1"), ("m2", "m2"), ("q", None)):
         monkeypatch.setattr(console, "input", lambda prompt="", typed=typed: typed)
         assert onboarding._choose_model(provider, "private-test-value", console) == expected
+
+
+def test_model_picker_does_not_force_a_recommended_or_single_result(monkeypatch, capsys):
+    names = ["recommended", *[f"model-{i}" for i in range(12)]]
+    monkeypatch.setattr(onboarding.ChatProvider, "available_models", lambda self: names)
+    provider = onboarding.Provider("Example", "https://example.org/v1", "", ("recommended",))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("-11\n/\n13\n"))
+    assert onboarding._choose_model(provider, "unused", Console()) == "model-9"
+    output = capsys.readouterr().out
+    assert "1. recommended" in output and "1. model-11" in output and "13. model-9" in output
+    monkeypatch.setattr(sys, "stdin", io.StringIO("q\n"))
+    assert onboarding._pick_model(["only"], Console()) is None
 
 
 def test_custom_endpoint_offers_the_models_the_service_lists(setup_cli, monkeypatch, capsys):
@@ -408,6 +447,33 @@ def test_azure_manual_setup_needs_a_key_and_going_back_saves_nothing(setup_cli, 
     assert cli.main(["login"]) == 1
     assert "Keys and Endpoint" in capsys.readouterr().out
     assert not setup_cli and not Settings.load().config_path.exists()
+
+
+@pytest.mark.parametrize("answer", ["", "1"])
+def test_single_microsoft_deployment_requires_a_choice_before_testing(setup_cli, monkeypatch, capsys, answer):
+    replies = iter(
+        [
+            {},
+            [{"name": "Default", "state": "Enabled", "id": "00000000-0000-0000-0000-000000000001"}],
+            [{"name": "demo", "kind": "OpenAI", "resourceGroup": "group"}],
+            [
+                {
+                    "name": "football",
+                    "properties": {"provisioningState": "Succeeded", "model": {"name": "gpt-4o"}},
+                }
+            ],
+        ]
+    )
+    monkeypatch.setattr(azure_auth, "_az", lambda *a, **kw: next(replies))
+    tested = []
+    monkeypatch.setattr(onboarding, "_check_chat", lambda url, model, *a: tested.append(model) is None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"2\n1\n/\n{answer}\n\n\n"))
+    assert cli.main(["login"]) == (0 if answer else 1)
+    output = capsys.readouterr().out
+    assert output.count("1. football (gpt-4o)") == 2
+    assert tested == (["football"] if answer else [])
+    assert Settings.load().model_configured == bool(answer)
+    assert not setup_cli
 
 
 def test_microsoft_sign_in_discovers_deployments_and_refreshes_without_saving_tokens(
@@ -527,7 +593,7 @@ def test_every_cloud_provider_connects_with_its_own_endpoint_and_key(setup_cli, 
         return httpx.Response(200, request=request, json={"data": [{"id": provider.models[-1]}]})
 
     monkeypatch.setattr(httpx.Client, "send", respond)
-    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{name}\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{name}\n1\n"))
     assert cli.main(["login"]) == 0
     bearer = "Bearer private-test-value"
     assert seen == [

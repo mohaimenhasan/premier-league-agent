@@ -728,10 +728,78 @@ def _chips_left(ctx: Ctx, history: dict) -> list[str]:
     return left
 
 
+def _season_average(rows: list[dict]) -> float | None:
+    return round(rows[-1]["total_points"] / len(rows), 2) if rows else None
+
+
+@tool(
+    "fpl_history",
+    "FPL manager's performance over the past N weeks: gameweek scores, transfer hits, average, "
+    "best week and overall rank change. Includes the current week unless completed_only is true.",
+    "fpl",
+    {
+        "team_id": {"type": "integer"},
+        "last": {
+            "type": "integer",
+            "description": "Number of gameweeks, default 8",
+            "minimum": 1,
+            "maximum": 38,
+        },
+        "completed_only": {"type": "boolean"},
+    },
+    ["team_id"],
+    sources=[SRC],
+)
+def fpl_history(ctx: Ctx, team_id: int, last: int = 8, completed_only: bool = False) -> dict:
+    history = ctx.data.fpl.entry_history(team_id).data
+    finished = {e["id"] for e in ctx.data.events() if e.get("finished")}
+    rows = sorted(history["current"], key=lambda r: r["event"])
+    if completed_only:
+        rows = [r for r in rows if r["event"] in finished]
+    if not rows:
+        raise ToolError("No gameweek history available for this team in the selected period.")
+
+    selected = rows[-max(1, min(last, 38)) :]
+    previous = rows[-len(selected) - 1] if len(rows) > len(selected) else None
+    start = previous.get("overall_rank") if previous else None
+    end = selected[-1].get("overall_rank")
+    weeks = []
+    for row in selected:
+        hits = row.get("event_transfers_cost") or 0
+        weeks.append(
+            {
+                "gw": row["event"],
+                "points": row["points"],
+                "hits": hits,
+                "net": row["points"] - hits,
+                "overall_rank": row.get("overall_rank"),
+            }
+        )
+    total = sum(w["net"] for w in weeks)
+    best = max(w["net"] for w in weeks)
+    provisional = [w["gw"] for w in weeks if w["gw"] not in finished]
+    return {
+        "team_id": team_id,
+        "gameweeks": len(weeks),
+        "net_points": total,
+        "average_net_points": round(total / len(weeks), 2),
+        "season_average": _season_average(rows),
+        "best_gameweeks": [w["gw"] for w in weeks if w["net"] == best],
+        "rank_before_period": start,
+        "overall_rank": end,
+        "places_gained": start - end if start and end else None,
+        "provisional_gameweeks": provisional,
+        "rank_source": "FPL gameweek history"
+        + (" (may update separately from the live profile)" if provisional else ""),
+        "weekly": weeks,
+    }
+
+
 @tool(
     "fpl_team",
     "A manager's FPL team by team id (the number in the FPL points page URL): squad, captain, "
-    "points, rank, bank, team value, estimated free transfers, chips left, and projected points.",
+    "points, rank, bank, team value, estimated free transfers, chips left, and projected points. "
+    "For past gameweeks use fpl_history.",
     "fpl",
     {"team_id": {"type": "integer"}},
     ["team_id"],
@@ -759,9 +827,11 @@ def fpl_team(ctx: Ctx, team_id: int) -> dict:
         )
         squad.append(r)
     return {
+        "team_id": team_id,
         "manager": f"{entry.get('player_first_name', '')} {entry.get('player_last_name', '')}".strip(),
         "team_name": entry.get("name"),
         "overall_points": entry.get("summary_overall_points"),
+        "season_average": _season_average(hist["current"]),
         "overall_rank": entry.get("summary_overall_rank"),
         "gameweek": ev,
         "gw_points": eh.get("points"),

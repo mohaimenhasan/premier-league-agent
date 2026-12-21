@@ -261,6 +261,8 @@ def league_table(ctx: Ctx, view: str = "overall") -> dict:
             }
         )
     rows.sort(key=lambda r: r["pos"])
+    if not rows:
+        raise ToolError("The Premier League hasn't published standings for this view yet.")
     out = {"season": d.season_label(), "after_matchweek": st.get("matchweek"), "view": view, "table": rows}
     if st.get("deductions"):
         out["points_deductions"] = st["deductions"]

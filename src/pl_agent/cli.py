@@ -33,7 +33,19 @@ HELP_CHAT = """Ask anything about the Premier League or FPL. Examples:
   best midfielders under 7m for the next 5 gameweeks
   plan my transfers (you can paste your FPL team ID or Points URL when prompted)
   Arsenal's next 3 fixtures   |   league table   |   live scores   |   who's injured at Chelsea?
-Commands: /login (change provider)  /reset (forget the conversation)  /tools  /model  /help  /exit"""
+Type / for all commands, or /login to change provider or model."""
+
+CHAT_COMMANDS = {
+    "/login": "Change provider or model",
+    "/model": "Show your current model",
+    "/table": "Show the Premier League standings",
+    "/history": "Show your last eight FPL gameweeks",
+    "/tools": "List football tools",
+    "/reset": "Clear this conversation",
+    "/help": "Show example questions",
+    "/exit": "Exit chat",
+    "/quit": "Exit chat (same as /exit)",
+}
 
 
 def _utf8() -> None:
@@ -156,6 +168,42 @@ def _render(console, answer, streamed: bool) -> None:
     console.print(Markdown(answer.text))
 
 
+def _chat_prompt(console):
+    if not (sys.stdin.isatty() and console.is_terminal) or console.is_dumb_terminal:
+        return lambda: console.input("[bold green]you>[/] ")
+
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.completion import WordCompleter
+    from prompt_toolkit.formatted_text import HTML
+    from prompt_toolkit.history import DummyHistory
+
+    return PromptSession(
+        HTML("<b><ansigreen>you&gt; </ansigreen></b>"),
+        completer=WordCompleter(
+            list(CHAT_COMMANDS), meta_dict=CHAT_COMMANDS, sentence=True, ignore_case=True
+        ),
+        history=DummyHistory(),
+        reserve_space_for_menu=len(CHAT_COMMANDS),
+    ).prompt
+
+
+def _command_menu(console) -> str:
+    while True:
+        console.print("\n[bold]Chat commands[/]")
+        for number, (command, description) in enumerate(CHAT_COMMANDS.items(), 1):
+            console.print(f"  {number}. [bold cyan]{command:<7}[/]  {description}")
+        choice = console.input("Number or command (Enter to return to chat): ").strip().lower()
+        if not choice:
+            return ""
+        if choice.isdecimal() and 1 <= int(choice) <= len(CHAT_COMMANDS):
+            return list(CHAT_COMMANDS)[int(choice) - 1]
+        command = "/" + choice.removeprefix("/")
+        if command in CHAT_COMMANDS:
+            return command
+        if choice != "/":
+            console.print("Choose a command from the list.")
+
+
 def cmd_chat(s: Settings, args) -> int:
     from pl_agent.agent import Agent
     from pl_agent.providers import ProviderError
@@ -165,9 +213,16 @@ def cmd_chat(s: Settings, args) -> int:
     agent = Agent(s, _data(s), on_event=printer)
     c.print(f"[bold]Premier League Agent[/] {__version__}  [dim]model: {s.model} @ {s.base_url}[/]")
     c.print(f"[dim]{HELP_CHAT}[/]\n")
+    read = _chat_prompt(c)
     while True:
         try:
-            q = c.input("[bold green]you>[/] ").strip()
+            q = read().strip()
+            if q.startswith("/"):
+                q = q.lower()
+                if q not in CHAT_COMMANDS:
+                    if q != "/":
+                        c.print("Unknown command. Choose one below.")
+                    q = _command_menu(c)
         except (EOFError, KeyboardInterrupt):
             c.print()
             return 0
@@ -181,6 +236,7 @@ def cmd_chat(s: Settings, args) -> int:
             continue
         if q == "/help":
             c.print(HELP_CHAT)
+            c.print("  ".join(CHAT_COMMANDS))
             continue
         if q == "/tools":
             _print_tools(c)
@@ -195,6 +251,10 @@ def cmd_chat(s: Settings, args) -> int:
                 f"{s.model} @ {s.base_url}" + (f"; reviewer {s.escalate_model}" if s.escalate_model else "")
             )
             continue
+        if q == "/table":
+            q = "Premier League table"
+        elif q == "/history":
+            q = "How did I do over the past 8 weeks?"
         printer.streamed = False
         try:
             answer = agent.ask(q, stream=not args.no_stream)
@@ -255,7 +315,11 @@ def cmd_ask(s: Settings, args) -> int:
                 return 0
             _render(c, a, printer.streamed)
             printer.streamed = False
-            a = agent.ask(c.input("[bold green]Team ID or Points URL>[/] "), stream=args.stream)
+            reply = c.input("[bold green]Team ID or Points URL>[/] ")
+            while reply.strip() == "/":
+                c.print(f"{TEAM_ID_HELP} Enter your ID, paste a Points URL or type 'skip' to cancel.")
+                reply = c.input("[bold green]Team ID or Points URL>[/] ")
+            a = agent.ask(reply, stream=args.stream)
     except (EOFError, KeyboardInterrupt):
         printer.done()
         c.print()
@@ -704,6 +768,9 @@ COMMANDS = {
 def main(argv: list[str] | None = None) -> int:
     _utf8()
     parser = build_parser()
+    if (sys.argv[1:] if argv is None else argv) == ["/"]:
+        parser.print_help()
+        return 0
     args = parser.parse_args(argv)
     s = Settings.load()
     if args.model:

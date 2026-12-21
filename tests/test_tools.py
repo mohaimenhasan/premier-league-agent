@@ -1,7 +1,9 @@
+from types import SimpleNamespace
+
 import pytest
 
 from pl_agent.router import route
-from pl_agent.tools import REGISTRY, ToolError, resolve_player, resolve_team
+from pl_agent.tools import REGISTRY, Ctx, ToolError, resolve_player, resolve_team, run_tool
 from pl_agent.tools.rules import _tokens
 
 
@@ -55,6 +57,26 @@ def test_rules_tokens_expand_fpl_slang():
     assert "automatic" in _tokens("how do autosubs work")
     assert "bench" in _tokens("when to play bb")
     assert _tokens("transfers") == _tokens("transfer")
+
+
+def test_fpl_history_uses_net_scores_and_pre_period_rank(data):
+    rows = [
+        {"event": 14, "points": 41, "total_points": 41, "overall_rank": 100},
+        {"event": 15, "points": 51, "total_points": 88, "overall_rank": 105, "event_transfers_cost": 4},
+        {"event": 16, "points": 49, "total_points": 137, "overall_rank": 80},
+    ]
+    data.fpl = SimpleNamespace(entry_history=lambda team_id: SimpleNamespace(data={"current": rows}))
+    ctx = Ctx(data, team_id=42)
+    result = run_tool(ctx, "fpl_history", {"last": 2})
+    assert result["team_id"] == 42 and result["gameweeks"] == 2
+    assert result["net_points"] == 96 and result["average_net_points"] == 48
+    assert result["best_gameweeks"] == [16] and result["provisional_gameweeks"] == [16]
+    assert result["weekly"][0]["net"] == 47 and result["places_gained"] == 20
+    finished = run_tool(ctx, "fpl_history", {"completed_only": True})
+    assert [w["gw"] for w in finished["weekly"]] == [14, 15]
+    assert finished["net_points"] == 88 and finished["places_gained"] is None
+    rows.clear()
+    assert "No gameweek history" in run_tool(ctx, "fpl_history", {})["error"]
 
 
 def test_every_tool_has_a_valid_schema():

@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,6 +28,13 @@ def test_unsupported_numbers_allows_rounding_and_ignores_context_numbers():
     assert unsupported_numbers(ok, evidence) == []
     bad = "Haaland has 131 points and xG/90 of 0.95."
     assert unsupported_numbers(bad, evidence) == ["131", "0.95"]
+
+
+def test_verifies_the_whole_rank_instead_of_individual_digit_groups():
+    evidence = '{"overall_rank":1863924,"points":[12,345]}'
+    assert unsupported_numbers("Rank: 1,863,924.", evidence) == []
+    assert unsupported_numbers("Rank: 1,863,925.", evidence) == ["1863925"]
+    assert unsupported_numbers("12 and 345 points", evidence) == []
 
 
 class FakeProvider:
@@ -78,7 +86,7 @@ def test_agent_calls_tool_then_answers(monkeypatch):
 def test_agent_flags_numbers_not_in_data(monkeypatch):
     p = FakeProvider([Reply("", [ToolCall("c1", "league_table", {})]), Reply("Arsenal have 99 points.")])
     a, _ = make_agent(p, monkeypatch=monkeypatch, results={"league_table": {"pts": 37}})
-    ans = a.ask("league table")
+    ans = a.ask("How many points do Arsenal have in the league table?")
     assert ans.unsupported_numbers == ["99"]
     assert "couldn't match 99" in ans.text
 
@@ -87,7 +95,7 @@ def test_reviewer_fixes_wrong_numbers(monkeypatch):
     p = FakeProvider([Reply("", [ToolCall("c1", "league_table", {})]), Reply("Arsenal have 99 points.")])
     r = FakeProvider([Reply("Arsenal have 37 points.")])
     a, _ = make_agent(p, reviewer=r, monkeypatch=monkeypatch, results={"league_table": {"pts": 37}})
-    ans = a.ask("league table")
+    ans = a.ask("How many points do Arsenal have in the league table?")
     assert ans.text == "Arsenal have 37 points."
     assert ans.reviewed_by == "fake" and ans.unsupported_numbers == []
 
@@ -96,7 +104,7 @@ def test_step_limit_forces_an_answer(monkeypatch):
     loop = [Reply("", [ToolCall(f"c{i}", "league_table", {"view": str(i)})]) for i in range(3)]
     p = FakeProvider([*loop, Reply("Done.")])
     a, calls = make_agent(p, monkeypatch=monkeypatch, results={"league_table": {"ok": 1}})
-    ans = a.ask("table")
+    ans = a.ask("Compare home and away tables")
     assert ans.text == "Done." and len(calls) == 3
     assert p.calls[-1][1] is None  # final call without tools
 
@@ -110,8 +118,37 @@ def test_repeated_identical_tool_call_is_not_refetched(monkeypatch):
         ]
     )
     a, calls = make_agent(p, monkeypatch=monkeypatch, results={"league_table": {"x": 1}})
-    a.ask("table")
+    a.ask("Compare home and away tables")
     assert len(calls) == 1
+
+
+def test_standings_are_rendered_in_full_without_model_or_context_trimming(monkeypatch):
+    rows = [dict(pos=i, team=f"Club {i}", p=1, w=0, d=1, l=0, gf=1, ga=1, gd=0, pts=1) for i in range(1, 21)]
+    table = {"table": rows, "season": "2026/27", "view": "away", "as_of": "now", "source": "Opta"}
+    a, calls = make_agent(FakeProvider([]), monkeypatch=monkeypatch, results={"league_table": table})
+    a.s.max_tool_chars = 150
+    assert a.ask("How is my team doing?").needs_team_id
+    answer = a.ask("Show me the Premier League away table", stream=True)
+    assert calls == [("league_table", {"view": "away"})]
+    assert all(f"| {i} | Club {i} |" in answer.text for i in range(1, 21))
+    assert a.history[-1]["content"] == answer.text and answer.tools_used[0]["ok"]
+
+
+def test_history_follow_up_uses_the_same_team_and_reports_data_errors(data, tmp_path):
+    rows = [
+        {"event": n, "points": 50, "total_points": n * 50, "overall_rank": 100000 - n} for n in range(1, 17)
+    ]
+    data.fpl = SimpleNamespace(entry_history=lambda team_id: SimpleNamespace(data={"current": rows}))
+    agent = Agent(Settings(cache_dir=tmp_path), data=data, provider=FakeProvider([Reply("Ready")]))
+    assert agent.ask("How is my team doing?").needs_team_id
+    agent.ask("this is my url https://fantasy.premierleague.com/en/entry/42/event/16")
+    answer = agent.ask("How did I do over the past 8 weeks?")
+    assert answer.tools_used[0]["args"] == {"team_id": 42, "last": 8, "completed_only": False}
+    assert "GW9-GW16: 400 points" in answer.text and "up 8 places" in answer.text
+    assert "GW16 is provisional" in answer.text
+    rows.clear()
+    answer = agent.ask("How did I do in the last eight completed gameweeks?")
+    assert not answer.tools_used[0]["ok"] and "No gameweek history" in answer.text
 
 
 def test_history_carries_only_final_turns(monkeypatch):
@@ -143,6 +180,7 @@ def test_invented_override_arguments_are_dropped(monkeypatch):
         "Plan my transfers for the next 3 gameweeks",
         "Who should I captain in GW17?",
         "How many points did I score?",
+        "How did I do over the past 8 weeks?",
         "Is anyone in my squad injured?",
         "When should I use my chips?",
     ],
@@ -155,7 +193,13 @@ def test_personal_question_asks_before_calling_model(monkeypatch, question):
 
 
 @pytest.mark.parametrize(
-    "reply", ["42", "My team ID is 42", "https://fantasy.premierleague.com/entry/42/event/17"]
+    "reply",
+    [
+        "42",
+        "My team ID is 42",
+        "https://fantasy.premierleague.com/entry/42/event/17",
+        "this is my url https://fantasy.premierleague.com/en/entry/42/event/16",
+    ],
 )
 def test_id_reply_resumes_original_question_and_only_lasts_for_chat(monkeypatch, reply):
     provider = FakeProvider(
@@ -169,7 +213,14 @@ def test_id_reply_resumes_original_question_and_only_lasts_for_chat(monkeypatch,
     agent, calls = make_agent(provider, monkeypatch=monkeypatch)
     question = "Plan my transfers for GW17"
     assert agent.ask(question).needs_team_id
-    for invalid in ("0", "-2", "1.5", "bad", "https://example.org/entry/12/event/17"):
+    for invalid in (
+        "0",
+        "-2",
+        "1.5",
+        "bad",
+        "https://example.org/entry/12/event/17",
+        "https://other.fantasy.premierleague.com/en/entry/42/event/16",
+    ):
         assert agent.ask(invalid).needs_team_id
     assert agent.ask(reply).text == "Plan"
     assert provider.calls[0][0][1]["content"] == question

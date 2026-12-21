@@ -28,8 +28,8 @@ Arsenal's next 3 fixtures (as of 21 Dec 2026 01:45 UTC):
 npx premier-league-agent
 ```
 
-1. Choose your AI from the menu: type a number or a name, like `groq`.
-2. For Azure, choose **Sign in with Microsoft** to pick a deployment without copying a key. For API key setup, open the link shown and paste the key at the hidden prompt, never in chat.
+1. Choose how to connect: an API key for a listed provider, a cloud sign-in, your own endpoint, or local Ollama. Type `/` to see all providers.
+2. Pick a model or deployment. For Azure, choose **Sign in with Microsoft** to find deployments without copying a key. If using a key, paste it at the hidden prompt, never in chat.
 3. Ask a question, for example "Who should I captain?" The agent will ask for your [FPL team ID](#connect-your-fpl-team) if it needs your squad.
 
 To install the `pl-agent` command permanently, run `npm install -g premier-league-agent`, then `pl-agent`.
@@ -61,11 +61,13 @@ pl-agent
 
 Ask "Who should I captain?" or "Plan my transfers" in chat. If you haven't connected a team, the agent asks for your **FPL team ID** before calling the model. Reply with the number or paste your Points page URL. It resumes your question and remembers the ID until you type `/reset` or exit. Type `skip` to cancel.
 
-The ID is the number after `/entry/` in your Points page URL. For example, `fantasy.premierleague.com/entry/1234567/event/16` means team **1234567**, not gameweek 16. To save it across chats and use it with MCP:
+The ID is the number after `/entry/` in your Points page URL. For example, `fantasy.premierleague.com/en/entry/1234567/event/16` means team **1234567**, not gameweek 16. To save it across chats and use it with MCP:
 
 ```sh
 pl-agent connect --team-id 1234567
 ```
+
+Type `/history` or ask "How did I do over the past 8 weeks?" for weekly scores, transfer costs and rank movement. The latest week may still be provisional. For finished weeks only, ask for the last eight completed gameweeks or run `pl-agent tool fpl_history last=8 completed_only=true` with a saved team ID. For the full Premier League standings, type `/table`.
 
 You can also include `team ID 1234567` in a question. Interactive `pl-agent ask` prompts when needed. Piped output and `ask --json` never wait for input; JSON includes `"needs_team_id": true` when the ID is missing.
 
@@ -87,7 +89,9 @@ The file stays on your computer and is ignored once the next deadline passes. Ev
 
 ## Pick a model
 
-Run `pl-agent login` to change provider or replace a key, or jump straight to one with `pl-agent login groq`. In chat, `/login` starts a fresh conversation when you switch. The app walks you through getting a key, then lists the models your account can use, with fast, low-cost ones first. Press Enter to take the first, type a number, or type a word to search. A final one-message test catches a wrong key, missing credit or a mistyped model name before you start chatting.
+Run `pl-agent login` or type `/login` in chat. Choose **Log in with an API key** for a listed provider, **Log in with a cloud provider** for Microsoft sign-in, **Bring your own API key** for a custom address, or **Run locally** for Ollama. To skip the menu, try `pl-agent login groq`.
+
+In chat, type `/` for all commands. During setup, `/` lists all providers or all options in the current model picker. Choose a model by number, search by name, or press Enter to accept the suggested model. The app checks the connection before saving. Switching providers starts a new conversation.
 
 | Setup | Where to get a key |
 |---|---|
@@ -124,7 +128,7 @@ On a CPU-only machine a 4B model needs about 1–2 minutes per answer. The promp
 
 Run `pl-agent login azure` and choose one of two options:
 
-1. **Sign in with Microsoft**: install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) if needed, then follow the Microsoft prompt. Choose your subscription, resource and deployment by number. The app skips choices when there's only one. Your account needs permission to list deployments and use the model. Azure CLI manages the sign-in and refreshes access. `pl-agent logout` disconnects the app without signing you out of Azure CLI.
+1. **Sign in with Microsoft**: install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) if needed, then follow the Microsoft prompt. Single subscriptions and resources are selected automatically. Always choose your deployment by number, even if there's just one. Press Enter to go back without testing or saving. Your account needs permission to list deployments and use the model. Azure CLI manages the sign-in and refreshes access. `pl-agent logout` disconnects the app without signing you out of Azure CLI.
 2. **I have an API key**: open *Keys and Endpoint* on your resource in the [Azure portal](https://portal.azure.com). Enter the address, paste your key at the hidden prompt and enter the deployment name from *Model deployments*. Use the deployment name, not the underlying model name.
 
 You can paste an OpenAI endpoint (`https://my-resource.openai.azure.com/openai/v1`), a Foundry resource (`https://my-resource.services.ai.azure.com`) or a project (`https://my-resource.services.ai.azure.com/api/projects/my-project`). Project URLs keep their project scope.
@@ -166,7 +170,7 @@ Save your team id with `pl-agent connect` (above) so you don't have to repeat it
 | Skill | Tools |
 |---|---|
 | Core | `gameweek_info`, `find_player` |
-| FPL | `player_profile`, `compare_players`, `best_players`, `injuries`, `fixture_difficulty`, `price_changes`, `gameweek_points`, `fpl_team`, `mini_league`, `captain_picks`, `plan_transfers`, `chip_advice` |
+| FPL | `player_profile`, `compare_players`, `best_players`, `injuries`, `fixture_difficulty`, `price_changes`, `gameweek_points`, `fpl_team`, `fpl_history`, `mini_league`, `captain_picks`, `plan_transfers`, `chip_advice` |
 | Matches | `fixtures`, `live_scores`, `match_details` |
 | Table | `league_table`, `team_form` |
 | Stats | `stat_leaders`, `player_season_stats`, `team_stats` |

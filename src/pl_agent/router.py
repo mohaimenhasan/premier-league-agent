@@ -201,6 +201,36 @@ _PERSONAL_FPL = re.compile(
 )
 
 
+_TABLE_REQUEST = re.compile(
+    r"(?:(?:can you |could you )?(?:show|give|get|list|display)(?: me)? |what(?:'s| is| are) )?"
+    r"(?:the )?(?:(?:current|latest|full|live|overall) )*"
+    r"(?:(?:premier league|epl|pl|league) )?(?:(home|away) )?(?:tables?|standings)"
+)
+_HISTORY_REQUEST = re.compile(
+    r"(?:how (?:did i do|have i done|have i been doing|did my team do)|"
+    r"(?:(?:show|give) (?:me )?)?my (?:fpl )?(?:performance|history|results|scores|points)) "
+    r"(?:(?:over|in|for) )?(?:the )?(?:last|past) (\d{1,2}|[a-z]+) (completed |finished )?"
+    r"(?:weeks?|gameweeks?|gws?)"
+)
+_COUNTS = {
+    word: n
+    for n, word in enumerate("one two three four five six seven eight nine ten eleven twelve".split(), 1)
+}
+
+
+def report_request(question: str) -> tuple[str, dict] | None:
+    """Only standalone requests for a table or scorecard, not questions asking for analysis."""
+    text = " ".join(question.lower().split()).strip(" !?.").removeprefix("please ").removesuffix(" please")
+    if table := _TABLE_REQUEST.fullmatch(text):
+        return "league_table", {"view": table[1] or "overall"}
+    if history := _HISTORY_REQUEST.fullmatch(text):
+        count = history[1]
+        last = int(count) if count.isdecimal() else _COUNTS.get(count, 0)
+        if 1 <= last <= 38:
+            return "fpl_history", {"last": last, "completed_only": bool(history[2])}
+    return None
+
+
 def personal_fpl_question(question: str) -> bool:
     """Requests that need the manager's actual squad rather than league-wide advice."""
     q = re.sub(r"[\s_-]+", " ", question.lower())
