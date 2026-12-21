@@ -325,6 +325,49 @@ def cmd_check(s: Settings, args) -> int:
     return 1 if failed else 0
 
 
+def cmd_backtest(s: Settings, args) -> int:
+    from pl_agent.backtest import backtest
+
+    rows = backtest(_data(s), args.gameweeks)
+    if args.json:
+        from dataclasses import asdict
+
+        print(json.dumps([asdict(r) for r in rows], indent=1))
+        return 0
+    from rich.table import Table
+
+    t = Table(
+        "GW",
+        "players",
+        "MAE model",
+        "MAE form",
+        "corr model",
+        "corr form",
+        "top-20 model",
+        "top-20 form",
+        "top-20 best",
+    )
+    for r in rows:
+        t.add_row(
+            str(r.gameweek),
+            str(r.players),
+            f"{r.mae_model:.2f}",
+            f"{r.mae_form:.2f}",
+            f"{r.corr_model:.2f}",
+            f"{r.corr_form:.2f}",
+            f"{r.top20_model:.2f}",
+            f"{r.top20_form:.2f}",
+            f"{r.top20_best:.2f}",
+        )
+    c = _console()
+    c.print(t)
+    c.print(
+        "[dim]Model rebuilt with only data from before each gameweek. top-20 = average actual points of the 20 "
+        "players each method ranked highest. Form = average points over the last 4 gameweeks.[/]"
+    )
+    return 0
+
+
 # --------------------------------------------------------------------------- doctor / config
 
 
@@ -493,6 +536,10 @@ def build_parser() -> argparse.ArgumentParser:
     dr = sub.add_parser("doctor", help="check APIs, solver and model connectivity")
     dr.add_argument("--live", action="store_true", help="also send a tiny prompt to the model")
 
+    bt = sub.add_parser("backtest", help="score the points model on gameweeks already played")
+    bt.add_argument("--gameweeks", type=int, default=6)
+    bt.add_argument("--json", action="store_true")
+
     cf = sub.add_parser("config", help="show or edit settings")
     cf.add_argument("action", nargs="?", default="show", choices=["show", "path", "init", "set"])
     cf.add_argument("values", nargs="*")
@@ -507,6 +554,7 @@ COMMANDS = {
     "tools": cmd_tools,
     "mcp": cmd_mcp,
     "check": cmd_check,
+    "backtest": cmd_backtest,
     "doctor": cmd_doctor,
     "config": cmd_config,
 }

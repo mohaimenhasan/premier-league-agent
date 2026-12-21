@@ -131,6 +131,7 @@ class Checker:
         if not self.quick:
             checks += [
                 ("pulse.sort_keys", self.pulse_sort_keys),
+                ("model.backtest", self.model_backtest),
                 ("optimizer.wildcard", self.optimizer_wildcard),
                 ("tools.smoke", self.tools_smoke),
             ]
@@ -478,6 +479,23 @@ class Checker:
         return not problems, "; ".join(
             problems
         ) or f"mu={m.mu:.2f}, home x{m.home_adv:.2f}; top 5-GW xP: {top_s}"
+
+    def model_backtest(self):
+        from pl_agent.backtest import backtest
+
+        rs = backtest(self.d, 3)
+        if not rs:
+            return True, "not enough finished gameweeks to backtest yet", WARN
+        m = sum(r.corr_model for r in rs) / len(rs)
+        f = sum(r.corr_form for r in rs) / len(rs)
+        tm = sum(r.top20_model for r in rs) / len(rs)
+        tf = sum(r.top20_form for r in rs) / len(rs)
+        gws = ", ".join(str(r.gameweek) for r in rs)
+        detail = (
+            f"GW {gws}: correlation with actual points {m:.2f} (form baseline {f:.2f}); "
+            f"top-20 picks averaged {tm:.1f} pts (form {tf:.1f})"
+        )
+        return m >= f or tm >= tf, detail, WARN
 
     def optimizer_wildcard(self):
         from pl_agent.tools import Ctx, run_tool
