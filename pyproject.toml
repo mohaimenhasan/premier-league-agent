@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "premier-league-agent"
-version = "0.2.0"
+version = "0.3.0"
 description = "A terminal agent for anything Premier League (FPL, fixtures, table, stats, injuries, live scores) backed by live data."
 readme = "README.md"
 license = "MIT"

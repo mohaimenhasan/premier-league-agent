@@ -1,6 +1,6 @@
 {
   "name": "premier-league-agent",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Terminal AI agent for everything Premier League and Fantasy Premier League, on live official data. Includes an MCP server.",
   "keywords": ["premier league", "fpl", "fantasy premier league", "football", "agent", "mcp", "ollama", "cli"],
   "homepage": "https://github.com/mohaimenhasan/premier-league-agent#readme",
