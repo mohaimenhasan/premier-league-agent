@@ -216,5 +216,5 @@ We rejected asking for passwords, storing the bearer token, and browser automati
 
 **Terms.** The FPL terms forbid using automated systems to access or extract information from the game. That covers even public reads. Every community tool (and this one) relies on those endpoints being tolerated for personal use. The README says so plainly. This tool is read-only, cached and rate-limited, never logs in, and never changes a team.
 
-**Publishing.** `.github/workflows/release.yml` publishes on a `v*` tag. It checks that the pyproject, `__init__` and npm versions match the tag, runs the tests, smoke-tests the launcher against the tagged tarball, creates a GitHub release, and runs `npm publish --provenance` when an `NPM_TOKEN` secret is set.
+**Publishing.** `.github/workflows/release.yml` publishes on a `v*` tag. It checks that the pyproject, `__init__` and npm versions match the tag, runs the tests, smoke-tests the launcher against the tagged tarball, creates a GitHub release, and runs `npm publish --provenance` through npm trusted publishing (GitHub OIDC, no stored token). npm stopped issuing classic tokens in November 2025 and write tokens now expire within 90 days, so OIDC is the only low-maintenance option. The first version has to be published by hand, because trusted publishing is configured on an existing package.
 

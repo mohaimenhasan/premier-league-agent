@@ -2,7 +2,8 @@ name: Release
 
 # Push a tag like v0.2.0 (matching the versions in pyproject.toml, src/pl_agent/__init__.py
 # and npm/package.json) to test, create a GitHub release and publish the npm launcher.
-# npm publishing needs an NPM_TOKEN repository secret (an npm "automation" or granular token).
+# npm publishing uses trusted publishing (OIDC), no token: on npmjs.com, package Settings ->
+# Trusted publishing -> GitHub Actions, repo mohaimenhasan/premier-league-agent, workflow release.yml.
 
 on:
   push:
@@ -43,12 +44,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag || true
       - name: Publish to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         working-directory: npm
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::warning::NPM_TOKEN secret not set; skipping npm publish"
+          npm install -g npm@latest  # trusted publishing needs npm >= 11.5.1
+          v=$(node -p "require('./package.json').version")
+          if npm view "premier-league-agent@$v" version >/dev/null 2>&1; then
+            echo "premier-league-agent@$v is already on npm"
             exit 0
           fi
           npm publish --provenance --access public
