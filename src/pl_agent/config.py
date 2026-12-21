@@ -38,6 +38,7 @@ class Settings:
     base_url: str = "http://localhost:11434/v1"
     model: str = "nemotron-3-nano:4b"
     api_key: str = "ollama"
+    team_id: int = 0  # your FPL team id (pl-agent connect)
     escalate_model: str = ""
     escalate_base_url: str = ""
     escalate_api_key: str = ""

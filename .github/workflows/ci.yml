@@ -57,3 +57,24 @@ jobs:
           pl-agent tool league_table
           pl-agent tool captain_picks limit=3
           pl-agent tool plan_transfers wildcard=true horizon=3
+
+  npm:
+    # The npm launcher with no uv installed: it must bootstrap uv and run this checkout.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Launcher smoke
+        shell: bash
+        env:
+          PL_AGENT_SOURCE: ${{ github.workspace }}
+        run: |
+          node npm/bin/pl-agent.js --version
+          node npm/bin/pl-agent.js tools > /dev/null
+          cd npm && npm pack --dry-run

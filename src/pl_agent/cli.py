@@ -246,13 +246,14 @@ def _parse_kv(pairs: list[str]) -> dict:
 
 
 def cmd_tool(s: Settings, args) -> int:
-    from pl_agent.tools import REGISTRY, Ctx, run_tool
+    from pl_agent.agent import make_ctx
+    from pl_agent.tools import REGISTRY, run_tool
 
     if args.name not in REGISTRY:
         print(f"unknown tool {args.name!r}. Run `pl-agent tools`.", file=sys.stderr)
         return 2
     params = json.loads(args.json_args) if args.json_args else _parse_kv(args.params)
-    out = run_tool(Ctx(_data(s)), args.name, params)
+    out = run_tool(make_ctx(s, _data(s)), args.name, params)
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 1 if "error" in out else 0
 
@@ -268,10 +269,10 @@ def cmd_tools(s: Settings, args) -> int:
 
 
 def cmd_mcp(s: Settings, args) -> int:
+    from pl_agent.agent import make_ctx
     from pl_agent.mcp_server import serve
-    from pl_agent.tools import Ctx
 
-    serve(Ctx(_data(s)))
+    serve(make_ctx(s, _data(s)))
     return 0
 
 
@@ -437,6 +438,100 @@ def cmd_doctor(s: Settings, args) -> int:
     return 0 if ok_all else 1
 
 
+def _config_set(s: Settings, key: str, value: str) -> str:
+    if key not in Settings.__dataclass_fields__:
+        raise SystemExit(f"unknown setting {key!r}")
+    lines = s.config_path.read_text(encoding="utf-8").splitlines() if s.config_path.exists() else []
+    rendered = value if value.isdigit() else json.dumps(value)
+    new = f"{key} = {rendered}"
+    for i, ln in enumerate(lines):
+        if ln.split("=", 1)[0].strip() == key:
+            lines[i] = new
+            break
+    else:
+        lines.append(new)
+    s.config_path.parent.mkdir(parents=True, exist_ok=True)
+    s.config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return new
+
+
+def cmd_connect(s: Settings, args) -> int:
+    from pl_agent import account
+
+    c = _console()
+    d = _data(s)
+    if args.how:
+        c.print(account.HOW_TO)
+        return 0
+    if args.forget:
+        removed = account.forget(s.cache_dir)
+        if s.team_id:
+            _config_set(s, "team_id", "0")
+        c.print("Forgot your team id" + (" and imported my-team data." if removed else "."))
+        return 0
+    team_id = args.team_id or s.team_id
+    if args.team_id:
+        try:
+            entry = d.fpl.entry(args.team_id).data
+        except Exception as e:
+            c.print(
+                f"[red]Couldn't find FPL team {args.team_id}:[/] {e}\n"
+                "Your team id is the number in the URL of your Points page: fantasy.premierleague.com/entry/<id>/event/<gw>"
+            )
+            return 1
+        _config_set(s, "team_id", str(args.team_id))
+        name = f"{entry.get('player_first_name', '')} {entry.get('player_last_name', '')}".strip()
+        c.print(
+            f"[green]Connected[/] team {args.team_id}: [bold]{entry.get('name')}[/] ({name}). "
+            "The agent will use it for 'my team' questions."
+        )
+    raw = None
+    if args.import_file:
+        raw = Path(args.import_file).read_text(encoding="utf-8-sig")
+    elif args.paste:
+        c.print("[dim]Paste the my-team JSON, then press Ctrl+D (Ctrl+Z then Enter on Windows):[/]")
+        raw = sys.stdin.read()
+    if raw is not None:
+        if not team_id:
+            c.print("[red]Give your team id too:[/] pl-agent connect --team-id <id> --import my-team.json")
+            return 1
+        try:
+            snap = account.save(s.cache_dir, team_id, raw, d)
+        except account.ImportErrorFPL as e:
+            c.print(f"[red]Import failed:[/] {e}\n\n{account.HOW_TO}")
+            return 1
+        mt = snap["my_team"]
+        ft = account.free_transfers(mt)
+        players = d.players()
+        c.print(
+            f"[green]Imported[/] exact team data for GW{snap['valid_for_gameweek']}: bank "
+            f"£{(mt['transfers'].get('bank') or 0) / 10:.1f}m, free transfers "
+            f"{'unlimited' if ft is None else ft}, chips available: "
+            f"{', '.join(account.chip_windows(mt)) or 'none'}."
+        )
+        c.print("Squad: " + ", ".join(players[p["element"]]["web_name"] for p in mt["picks"]))
+        c.print(
+            "[dim]Stored only on this computer; ignored after the next deadline. Re-import after transfers.[/]"
+        )
+        return 0
+    if not args.team_id:
+        snap = account.load(s.cache_dir, d)
+        c.print(f"Team id: {s.team_id or 'not set'}")
+        c.print(
+            "my-team data: "
+            + (
+                f"imported {snap['imported_at']} (valid for GW{snap['valid_for_gameweek']})"
+                if snap
+                else "none (estimates are used)"
+            )
+        )
+        c.print(
+            "\n[bold]Connect:[/] pl-agent connect --team-id <id>\n"
+            "[bold]Exact data (selling prices, free transfers, chips):[/] pl-agent connect --how"
+        )
+    return 0
+
+
 def cmd_config(s: Settings, args) -> int:
     if args.action == "path":
         print(s.config_path)
@@ -465,21 +560,7 @@ def cmd_config(s: Settings, args) -> int:
     if args.action == "set":
         if len(args.values) != 2:
             raise SystemExit("usage: pl-agent config set KEY VALUE")
-        key, value = args.values
-        if key not in Settings.__dataclass_fields__:
-            raise SystemExit(f"unknown setting {key!r}")
-        lines = s.config_path.read_text(encoding="utf-8").splitlines() if s.config_path.exists() else []
-        rendered = value if value.isdigit() else json.dumps(value)
-        new = f"{key} = {rendered}"
-        for i, ln in enumerate(lines):
-            if ln.split("=", 1)[0].strip() == key:
-                lines[i] = new
-                break
-        else:
-            lines.append(new)
-        s.config_path.parent.mkdir(parents=True, exist_ok=True)
-        s.config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(new)
+        print(_config_set(s, *args.values))
         return 0
     shown = {k: str(getattr(s, k)) for k in Settings.__dataclass_fields__}
     for k in ("api_key", "escalate_api_key"):
@@ -540,6 +621,13 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("--gameweeks", type=int, default=6)
     bt.add_argument("--json", action="store_true")
 
+    cn = sub.add_parser("connect", help="connect your FPL team (team id, optional exact my-team import)")
+    cn.add_argument("--team-id", type=int, help="your FPL team id (number in your Points page URL)")
+    cn.add_argument("--import", dest="import_file", help="my-team JSON exported from your signed-in browser")
+    cn.add_argument("--paste", action="store_true", help="paste the my-team JSON on stdin")
+    cn.add_argument("--how", action="store_true", help="show how to export my-team data")
+    cn.add_argument("--forget", action="store_true", help="remove saved team id and imported data")
+
     cf = sub.add_parser("config", help="show or edit settings")
     cf.add_argument("action", nargs="?", default="show", choices=["show", "path", "init", "set"])
     cf.add_argument("values", nargs="*")
@@ -555,6 +643,7 @@ COMMANDS = {
     "mcp": cmd_mcp,
     "check": cmd_check,
     "backtest": cmd_backtest,
+    "connect": cmd_connect,
     "doctor": cmd_doctor,
     "config": cmd_config,
 }

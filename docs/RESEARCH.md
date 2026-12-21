@@ -200,3 +200,21 @@ The open questions are settled. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and 
 - **MCP:** our own ~100-line stdio JSON-RPC server, because the official SDK's API changed between 1.x and 2.x. Verified with the official Python MCP client.
 - **Accuracy:** `pl-agent check` plus a daily GitHub Action (cross-source scores, kick-offs, table, invariants, schema, sort keys, model backtest, snapshot diffs), with automatic issues on failure.
 - **Model:** a component xP model, backtested against a form baseline on GW8–15 (top-20 picks: 4.97 vs 3.88 actual points per player).
+
+## 10. npm install and connecting an FPL account (2026-12-21)
+
+**npm.** The standard way to ship a Python tool on npm is a thin Node launcher that runs `uvx`. The official Python MCP servers are run with `uvx`, and the MCP docs show `npx`/`uvx` side by side. `npm/bin/pl-agent.js` does exactly that. It uses `uvx` if it's on PATH. Otherwise it downloads the official uv binary for the platform from Astral's GitHub releases into `~/.cache/pl-agent/uv`. It then runs `uvx --from <tagged GitHub tarball> pl-agent ...`. A tarball (not `git+https`) means users don't need Git. With only Node installed, it was tested on Windows end to end in about 9 s cold. stdout is left untouched, so `npx -y premier-league-agent mcp` is a clean MCP stream. A later option is PyInstaller binaries as per-platform `optionalDependencies` (the esbuild pattern), which removes the first-run download but adds a build matrix. Not worth it yet.
+
+**FPL login.** In 2026 FPL moved sign-in to PingOne (OIDC with PKCE), and the API now takes `X-API-Authorization: Bearer <token>`. The old `users.premierleague.com` cookie login no longer resolves, so every community library's username/password login is broken. Without a token, `/api/my-team/{id}/` returns 403 and `/api/me/` returns `player: null`. FPL offers no OAuth or API for third-party apps, so there is no legitimate "Sign in with FPL" button to build.
+
+**What we do instead:**
+
+1. **Team id** (`pl-agent connect --team-id N`). Everything public works: squad at the last deadline, history, chips used, transfers, leagues. Free transfers come from the transfer history (banking up to 5, as in 2024/25+), and selling prices from FPL's 50% sell-on rule.
+2. **my-team import** (`pl-agent connect --import file` / `--paste`). The user copies the `/api/my-team/{id}/` response from their own signed-in browser's Network tab. That gives exact `selling_price` per pick, `transfers.limit/made/bank`, chip `status_for_entry` and pending transfers. It is validated (15 picks, known player ids), stored locally, and ignored after the next deadline. Tools say whether they used exact or estimated data.
+
+We rejected asking for passwords, storing the bearer token, and browser automation. They are fragile, a security risk, and further against the terms.
+
+**Terms.** The FPL terms forbid using automated systems to access or extract information from the game. That covers even public reads. Every community tool (and this one) relies on those endpoints being tolerated for personal use. The README says so plainly. This tool is read-only, cached and rate-limited, never logs in, and never changes a team.
+
+**Publishing.** `.github/workflows/release.yml` publishes on a `v*` tag. It checks that the pyproject, `__init__` and npm versions match the tag, runs the tests, smoke-tests the launcher against the tagged tarball, creates a GitHub release, and runs `npm publish --provenance` when an `NPM_TOKEN` secret is set.
+

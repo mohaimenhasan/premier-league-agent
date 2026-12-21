@@ -121,6 +121,17 @@ Rewrite the answer so every fact and number comes from the tool results (simple 
 Keep it short and keep the useful advice. Output only the final answer."""
 
 
+def make_ctx(s: Settings, data) -> Ctx:
+    """Tool context with the user's saved team id and imported my-team data, if any."""
+    from pl_agent import account
+
+    try:
+        acc = account.load(s.cache_dir, data)
+    except Exception:
+        acc = None
+    return Ctx(data, team_id=s.team_id or None, account=acc)
+
+
 class Agent:
     def __init__(
         self,
@@ -132,7 +143,7 @@ class Agent:
     ):
         self.s = settings or Settings.load()
         self.data = data or Data(HttpCache(self.s.cache_dir))
-        self.ctx = Ctx(self.data)
+        self.ctx = make_ctx(self.s, self.data)
         self.provider = provider or ChatProvider(
             self.s.base_url, self.s.model, self.s.api_key, self.s.request_timeout, self.s.num_ctx
         )
@@ -159,7 +170,10 @@ class Agent:
         skills = route(question, last_user)
         tools = self.tools_for(skills)
         self.on_event("route", {"skills": skills, "tools": [t["function"]["name"] for t in tools]})
-        messages = [{"role": "system", "content": system_prompt(self.data)}, *self.history[-6:]]
+        messages = [
+            {"role": "system", "content": system_prompt(self.data, self.ctx.team_id, bool(self.ctx.account))},
+            *self.history[-6:],
+        ]
         messages.append({"role": "user", "content": question})
         used: list[dict] = []
         seen: dict[str, str] = {}

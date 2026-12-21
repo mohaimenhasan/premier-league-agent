@@ -24,7 +24,7 @@ and say it is a projection, not a certainty.
 - Only answer Premier League / football questions. Politely decline anything else."""
 
 
-def system_prompt(data: Data | None) -> str:
+def system_prompt(data: Data | None, team_id: int | None = None, exact: bool = False) -> str:
     now = datetime.now(timezone.utc)
     today = now.strftime("%a %d %b %Y, %H:%M UTC")
     season, gw_line = "unknown", "Gameweek info: call gameweek_info."
@@ -44,4 +44,14 @@ def system_prompt(data: Data | None) -> str:
                 gw_line = " ".join(parts)
         except Exception:  # offline: the model can still call gameweek_info
             pass
-    return SYSTEM.format(today=today, season=season, gw_line=gw_line)
+    out = SYSTEM.format(today=today, season=season, gw_line=gw_line)
+    if team_id:
+        out += (
+            f"\n- The user's own FPL team id is {team_id}. Use it for 'my team' questions without asking"
+            + (
+                " (their exact my-team data is imported: selling prices, free transfers, chips)."
+                if exact
+                else "."
+            )
+        )
+    return out

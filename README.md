@@ -13,7 +13,8 @@ Arsenal's next 3 fixtures (as of 21 Dec 2026 01:45 UTC):
  19  Sat 02 Jan 2027 15:00 UTC  Ipswich Town    Home   2
 ```
 
-- **Live and keyless.** Data comes straight from the official FPL API and premierleague.com (Opta). No API keys, no account, no scraping.
+- **Live and keyless.** Data comes straight from the official FPL API and premierleague.com (Opta). No API keys, no login, no scraping.
+- **Your team, safely.** Save your FPL team id, and optionally import your exact selling prices and free transfers from your own browser. No password, ever.
 - **Bring your own model.** Local Ollama by default (works on a laptop CPU), or any OpenAI-compatible API: OpenAI, Ollama cloud, OpenRouter, Groq, LM Studio, vLLM.
 - **Real maths.** Expected points come from a component model (minutes, xG/xA, clean-sheet odds, bonus, defensive contributions). Transfers, captain, bench and chips come from a mixed-integer solver. The language model never does the maths.
 - **Checked accuracy.** Every number in an answer is checked against the data the tools returned. A daily job cross-checks the two official sources and diffs the data day to day. See [Accuracy](#accuracy).
@@ -21,7 +22,17 @@ Arsenal's next 3 fixtures (as of 21 Dec 2026 01:45 UTC):
 
 ## Install
 
-You need Python 3.10+. With [uv](https://docs.astral.sh/uv/) (recommended):
+**With Node.js** (easiest, nothing else needed):
+
+```sh
+npx premier-league-agent          # run it once
+npm install -g premier-league-agent
+pl-agent doctor
+```
+
+The npm package is a small launcher. On first run it downloads [uv](https://docs.astral.sh/uv/) (one ~20 MB file, kept in `~/.cache/pl-agent`) unless you already have it. uv then fetches Python and the agent itself. Nothing is installed system-wide.
+
+**With Python 3.10+**, using [uv](https://docs.astral.sh/uv/):
 
 ```sh
 uv tool install git+https://github.com/mohaimenhasan/premier-league-agent
@@ -41,6 +52,30 @@ Then check everything is reachable:
 ```sh
 pl-agent doctor
 ```
+
+## Connect your FPL team
+
+```sh
+pl-agent connect --team-id 1234567
+```
+
+Your team id is the number in the URL of your Points page: `fantasy.premierleague.com/entry/<id>/event/16`. Once saved, "my team", "plan my transfers" and "when should I use my chips" just work, in chat and over MCP.
+
+With only the team id, the agent sees what FPL shows publicly: your squad at the last deadline, history, chips used and mini-leagues. Free transfers are worked out from your history, and selling prices are estimated with FPL's 50% sell-on rule.
+
+**Exact data (optional, about a minute per gameweek).** Selling prices, free transfers, chips left and transfers you've made since the deadline are only shown to you, when you're signed in. FPL has no login for third-party apps, so this tool never asks for your password or holds a login token. Instead, you copy that one response from your own browser:
+
+1. Sign in at fantasy.premierleague.com and open **Pick Team**.
+2. Open developer tools (F12), go to the **Network** tab, reload, and type `my-team` in the filter.
+3. Click the request `.../api/my-team/<id>/`, open **Response**, and copy everything.
+4. Save it as `my-team.json` and run `pl-agent connect --import my-team.json` (or `pl-agent connect --paste`).
+
+```
+$ pl-agent connect --import my-team.json
+Imported exact team data for GW17: bank £1.5m, free transfers 1, chips available: bboost.
+```
+
+The file stays on your computer and is ignored once the next deadline passes. Every team answer says whether it used your exact data or public estimates. `pl-agent connect` shows the status, `pl-agent connect --how` repeats these steps, and `pl-agent connect --forget` removes everything.
 
 ## Pick a model
 
@@ -76,12 +111,12 @@ pl-agent backtest                         # how well the points model did on pas
 Things you can ask:
 
 - *Who should I captain?* · *Best midfielders under £7m for the next 5 gameweeks* · *Differentials under 10% owned*
-- *Plan my transfers, team id 1234567* · *When should I play my Bench Boost?* · *Is it worth wildcarding now?*
+- *Plan my transfers* · *When should I play my Bench Boost?* · *Is it worth wildcarding now?*
 - *Who's injured at Chelsea and when are they back?* · *Which players will rise in price tonight?*
 - *Live scores* · *Who scored for Newcastle at Brentford?* · *Show the table* · *Spurs' last 5 results*
 - *Most assists this season* · *Compare Haaland, Isak and Calvert-Lewin* · *How do autosubs work?*
 
-Your FPL team id is the number in the URL of your team's Points page (`fantasy.premierleague.com/entry/<id>/event/16`). The agent never asks for your password.
+Save your team id with `pl-agent connect` (above) so you don't have to repeat it. The agent never asks for your password.
 
 ## Tools
 
@@ -103,7 +138,7 @@ How the numbers are made: [docs/MODEL.md](docs/MODEL.md). How the agent works: [
 Claude Code:
 
 ```sh
-claude mcp add premier-league -- uvx --from git+https://github.com/mohaimenhasan/premier-league-agent pl-agent mcp
+claude mcp add premier-league -- npx -y premier-league-agent mcp
 ```
 
 Claude Desktop (`claude_desktop_config.json`), Cursor (`~/.cursor/mcp.json`) and most other clients:
@@ -112,8 +147,8 @@ Claude Desktop (`claude_desktop_config.json`), Cursor (`~/.cursor/mcp.json`) and
 {
   "mcpServers": {
     "premier-league": {
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/mohaimenhasan/premier-league-agent", "pl-agent", "mcp"]
+      "command": "npx",
+      "args": ["-y", "premier-league-agent", "mcp"]
     }
   }
 }
@@ -126,12 +161,14 @@ VS Code (`.vscode/mcp.json`):
   "servers": {
     "premier-league": {
       "type": "stdio",
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/mohaimenhasan/premier-league-agent", "pl-agent", "mcp"]
+      "command": "npx",
+      "args": ["-y", "premier-league-agent", "mcp"]
     }
   }
 }
 ```
+
+Without Node, use `"command": "uvx", "args": ["--from", "git+https://github.com/mohaimenhasan/premier-league-agent", "pl-agent", "mcp"]`. A team id saved with `pl-agent connect` is used by the MCP tools too.
 
 If you installed it with `uv tool install` or `pipx`, use `"command": "pl-agent", "args": ["mcp"]`.
 
@@ -167,6 +204,8 @@ ruff check src tests && ruff format --check src tests
 ## Disclaimer
 
 Not affiliated with or endorsed by the Premier League or Fantasy Premier League. It reads publicly available data, read-only, for personal and non-commercial use. Each user runs their own copy; no data is redistributed. Projections are estimates, not guarantees.
+
+The FPL [terms](https://fantasy.premierleague.com/help/terms) restrict automated access to the game. This tool only reads, at a gentle rate with caching, the same endpoints the FPL site and long-standing community tools use. It never logs in, and never makes transfers or changes your team. You use it at your own discretion.
 
 ## License
 

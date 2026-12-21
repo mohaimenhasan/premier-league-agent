@@ -1,0 +1,54 @@
+name: Release
+
+# Push a tag like v0.2.0 (matching the versions in pyproject.toml, src/pl_agent/__init__.py
+# and npm/package.json) to test, create a GitHub release and publish the npm launcher.
+# npm publishing needs an NPM_TOKEN repository secret (an npm "automation" or granular token).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write # npm provenance
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Versions match the tag
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          py=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          init=$(python -c "import re;print(re.search(r'__version__ = \"(.+)\"', open('src/pl_agent/__init__.py').read()).group(1))")
+          npmv=$(node -p "require('./npm/package.json').version")
+          echo "tag=$tag pyproject=$py __init__=$init npm=$npmv"
+          test "$tag" = "$py" && test "$tag" = "$init" && test "$tag" = "$npmv"
+      - name: Test
+        run: |
+          python -m pip install -e ".[dev]"
+          pytest -q
+      - name: Launcher runs the tagged source
+        run: node npm/bin/pl-agent.js --version | grep -F "${GITHUB_REF_NAME#v}"
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag || true
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        working-directory: npm
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::warning::NPM_TOKEN secret not set; skipping npm publish"
+            exit 0
+          fi
+          npm publish --provenance --access public

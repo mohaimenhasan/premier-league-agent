@@ -32,9 +32,11 @@ answer (+ which tools ran, unsupported numbers, reviewer)
 | `router.py`, `prompts.py` | Keep the prompt small: about 600–1,750 tokens including tool schemas |
 | `agent.py` | The loop, tool-output trimming, repeat-call cache, number verifier, reviewer pass |
 | `mcp_server.py` | MCP over stdio (JSON-RPC), dependency-free |
+| `account.py` | Your FPL account without a login: the saved team id plus an optional my-team import (exact selling prices, free transfers, chips), stored locally and dropped after the next deadline |
 | `checker.py` | Data-accuracy checks, snapshots, diffs, markdown report |
 | `backtest.py` | Point-in-time model rebuild and scoring |
-| `cli.py` | `chat`, `ask`, `tool`, `tools`, `mcp`, `check`, `backtest`, `doctor`, `config` |
+| `cli.py` | `chat`, `ask`, `tool`, `tools`, `mcp`, `check`, `backtest`, `connect`, `doctor`, `config` |
+| `npm/` | The npm launcher (`npx premier-league-agent`): runs the Python CLI through uv, downloading uv first if needed |
 
 ## Design choices
 

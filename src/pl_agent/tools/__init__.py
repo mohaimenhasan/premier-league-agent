@@ -28,6 +28,8 @@ class ToolError(Exception):
 @dataclass
 class Ctx:
     data: Data
+    team_id: int | None = None  # saved with `pl-agent connect`
+    account: dict | None = None  # imported my-team snapshot (see account.py)
 
 
 @dataclass
@@ -76,9 +78,12 @@ class Tool:
             if t in ("integer", "number") and v <= 0 and k not in self.required and k not in self.zero_ok:
                 continue
             clean[k] = v
+        if "team_id" in self.params and "team_id" not in clean and getattr(ctx, "team_id", None):
+            clean["team_id"] = ctx.team_id
         missing = [r for r in self.required if r not in clean]
         if missing:
-            raise ToolError(f"missing required argument(s): {', '.join(missing)}")
+            hint = " (run `pl-agent connect --team-id <id>` to save yours)" if "team_id" in missing else ""
+            raise ToolError(f"missing required argument(s): {', '.join(missing)}{hint}")
         result = self.fn(ctx, **clean)
         result.setdefault("as_of", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
         if self.sources:
