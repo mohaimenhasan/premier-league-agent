@@ -470,13 +470,21 @@ def cmd_doctor(s: Settings, args) -> int:
             c.print(f"[dim]--   {label:<22} not configured (optional)[/]")
             continue
         try:
-            line(True, label, f"{model} @ {url}: " + ChatProvider(url, model, key, 15).ping())
+            provider = ChatProvider(url, model, key, 15, azure_reasoning_effort=s.azure_reasoning_effort)
+            line(True, label, f"{model} @ {url}: " + provider.ping())
         except Exception as e:
             line(False, label, f"{model} @ {url}: {type(e).__name__}: {e}")
     if args.live:
         from pl_agent.providers import ChatProvider as P
 
-        p = P(s.base_url, s.model, s.api_key, s.request_timeout, s.num_ctx)
+        p = P(
+            s.base_url,
+            s.model,
+            s.api_key,
+            s.request_timeout,
+            s.num_ctx,
+            azure_reasoning_effort=s.azure_reasoning_effort,
+        )
         import time
 
         t = time.monotonic()

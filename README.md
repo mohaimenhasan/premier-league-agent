@@ -29,7 +29,7 @@ npx premier-league-agent
 ```
 
 1. Choose your AI from the menu: type a number or a name, like `groq`.
-2. For cloud AI, open the link shown, create an API key and paste it at the hidden prompt. Press Enter even though you can't see the key. Never paste it into chat.
+2. For Azure, choose **Sign in with Microsoft** to pick a deployment without copying a key. For API key setup, open the link shown and paste the key at the hidden prompt, never in chat.
 3. Ask a question, for example "Who should I captain?" The agent will ask for your [FPL team ID](#connect-your-fpl-team) if it needs your squad.
 
 To install the `pl-agent` command permanently, run `npm install -g premier-league-agent`, then `pl-agent`.
@@ -95,7 +95,7 @@ Run `pl-agent login` to change provider or replace a key, or jump straight to on
 | **Claude** | [Claude Console](https://platform.claude.com/keys/api-keys) |
 | **Gemini** | [Google AI Studio](https://aistudio.google.com/apikey) |
 | **Ollama** | [Install Ollama](https://ollama.com/download), then run `ollama pull nemotron-3-nano:4b`. No key needed for local models. |
-| **Azure OpenAI** | Your own deployment. See [Azure OpenAI and other addresses](#azure-openai-and-other-addresses). |
+| **Azure OpenAI** | [Sign in with Microsoft or use a key](#azure-openai-and-other-addresses). |
 | **OpenRouter** | [openrouter.ai/keys](https://openrouter.ai/keys) |
 | **Groq** | [console.groq.com/keys](https://console.groq.com/keys) |
 | **Mistral** | [console.mistral.ai/api-keys](https://console.mistral.ai/api-keys) |
@@ -122,11 +122,14 @@ On a CPU-only machine a 4B model needs about 1–2 minutes per answer. The promp
 
 ### Azure OpenAI and other addresses
 
-Choose **Azure OpenAI** if you host a model on Azure. You need three things from the [Azure portal](https://portal.azure.com):
+Run `pl-agent login azure` and choose one of two options:
 
-1. **Endpoint**: open your resource, then *Keys and Endpoint*. You can paste the endpoint or just the resource name.
-2. **Key**: *Key 1* on the same page. Microsoft Entra ID sign-in isn't supported, so a key is required.
-3. **Deployment name**: the name you gave your model under *Model deployments*. This is case-sensitive.
+1. **Sign in with Microsoft**: install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) if needed, then follow the Microsoft prompt. Choose your subscription, resource and deployment by number. The app skips choices when there's only one. Your account needs permission to list deployments and use the model. Azure CLI manages the sign-in and refreshes access. `pl-agent logout` disconnects the app without signing you out of Azure CLI.
+2. **I have an API key**: open *Keys and Endpoint* on your resource in the [Azure portal](https://portal.azure.com). Enter the address, paste your key at the hidden prompt and enter the deployment name from *Model deployments*. Use the deployment name, not the underlying model name.
+
+You can paste an OpenAI endpoint (`https://my-resource.openai.azure.com/openai/v1`), a Foundry resource (`https://my-resource.services.ai.azure.com`) or a project (`https://my-resource.services.ai.azure.com/api/projects/my-project`). Project URLs keep their project scope.
+
+Azure uses the Responses API so the model can reason and call football tools together. By default the deployment chooses the reasoning effort. To request a specific level on supported models, run `pl-agent config set azure_reasoning_effort high` or set `PL_AGENT_AZURE_REASONING_EFFORT`. Higher effort can cost more. Use `auto` to restore the default and allow older deployments to use Chat Completions.
 
 Choose **Other address** for anything else that speaks the OpenAI API, such as a company gateway, LM Studio, vLLM or a provider not listed (Cloudflare Workers AI, AWS Bedrock, Moonshot, Z.ai, MiniMax and similar). Paste its address (usually ending in `/v1`), the key if it uses one, and pick from the models it lists or type a name. Plain `http://` is only accepted for `localhost`, private network addresses and `.local` names, so your key is never sent unencrypted over the internet.
 

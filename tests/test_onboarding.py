@@ -8,7 +8,7 @@ import pytest
 from keyring.errors import NoKeyringError
 from rich.console import Console
 
-from pl_agent import cli, onboarding
+from pl_agent import azure_auth, cli, onboarding
 from pl_agent.config import Settings
 from pl_agent.providers import CLAUDE, GEMINI, OPENAI
 
@@ -81,20 +81,30 @@ def test_custom_endpoint_on_azure_binds_key_to_that_address(setup_cli, monkeypat
 
     def respond(client, request, **kwargs):
         seen.append((str(request.url), request.headers["authorization"], json.loads(request.content)))
-        return httpx.Response(200, request=request, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "status": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            },
+        )
 
     monkeypatch.setattr(httpx.Client, "send", respond)
     pasted = (
         "https://my-res.openai.azure.com/openai/deployments/my-fpl/chat/completions?api-version=2025-01-01"
     )
-    monkeypatch.setattr(sys, "stdin", io.StringIO(f"5\nhttp://my-res.openai.azure.com\n{pasted}\n\n/exit\n"))
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(f"5\n2\nhttp://my-res.openai.azure.com\n{pasted}\n\n/exit\n")
+    )
     assert cli.main(["chat"]) == 0
     output = capsys.readouterr().out
     assert "Use an https:// address" in output and "private-test-value" not in output
     url, auth, body = seen[0]
-    assert url == "https://my-res.openai.azure.com/openai/v1/chat/completions"
+    assert url == "https://my-res.openai.azure.com/openai/v1/responses"
     assert auth == "Bearer private-test-value"
     assert body["model"] == "my-fpl" and "temperature" not in body
+    assert body["tools"][0]["name"] == "gameweek_info"
 
     saved = Settings.load()
     assert (saved.base_url, saved.model, saved.api_key) == (
@@ -188,7 +198,7 @@ def test_custom_endpoint_wrong_model_explains_and_saves_nothing(setup_cli, monke
             404, request=request, json={"error": {"code": "DeploymentNotFound"}}
         ),
     )
-    monkeypatch.setattr(sys, "stdin", io.StringIO("5\nhttps://my-res.openai.azure.com\nwrong-name\n\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("5\n2\nhttps://my-res.openai.azure.com\nwrong-name\n\n"))
     assert cli.main(["login"]) == 1
     output = " ".join(capsys.readouterr().out.split())
     assert "my-res.openai.azure.com doesn't recognise that model or address" in output
@@ -392,11 +402,91 @@ def test_custom_endpoint_offers_the_models_the_service_lists(setup_cli, monkeypa
     assert Settings.load().model == "alpha-flash"
 
 
-def test_azure_needs_a_key_and_going_back_saves_nothing(setup_cli, monkeypatch, capsys):
+def test_azure_manual_setup_needs_a_key_and_going_back_saves_nothing(setup_cli, monkeypatch, capsys):
     monkeypatch.setattr(onboarding.getpass, "getpass", lambda prompt: "")
-    monkeypatch.setattr(sys, "stdin", io.StringIO("azure\nmy-res\n\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("azure\n2\nmy-res\n\n"))
     assert cli.main(["login"]) == 1
     assert "Keys and Endpoint" in capsys.readouterr().out
+    assert not setup_cli and not Settings.load().config_path.exists()
+
+
+def test_microsoft_sign_in_discovers_deployments_and_refreshes_without_saving_tokens(
+    setup_cli, monkeypatch, capsys
+):
+    sub = "00000000-0000-0000-0000-000000000001"
+    auth_calls = []
+    requests = []
+    clock = [1000]
+
+    def fake_az(*args, interactive=False):
+        if args == ("login",):
+            assert interactive
+            return {}
+        if args == ("account", "list"):
+            return [{"state": "Enabled", "id": sub, "name": "My Azure"}]
+        assert args[args.index("--subscription") + 1] == sub
+        if args[:3] == ("cognitiveservices", "account", "list"):
+            return [
+                {
+                    "name": "res",
+                    "kind": "AIServices",
+                    "resourceGroup": "my-group",
+                    "properties": {"customSubDomainName": "my-host"},
+                }
+            ]
+        if args[:4] == ("cognitiveservices", "account", "deployment", "list"):
+            return [
+                {"name": n, "properties": {"provisioningState": "Succeeded"}} for n in ("first", "second")
+            ]
+        assert args[:2] == ("account", "get-access-token")
+        auth_calls.append(args)
+        return {"accessToken": f"fake-token-{len(auth_calls)}", "expires_on": clock[0] + 600}
+
+    def respond(request):
+        assert str(request.url) == "https://my-host.services.ai.azure.com/openai/v1/responses"
+        assert json.loads(request.content)["model"] == "second"
+        requests.append(request.headers["authorization"])
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            },
+        )
+
+    monkeypatch.setattr(azure_auth, "_az", fake_az)
+    monkeypatch.setattr(azure_auth.time, "time", lambda: clock[0])
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: respond(request))
+    monkeypatch.setattr(onboarding.getpass, "getpass", lambda prompt: pytest.fail("Shouldn't ask for a key"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n2\n"))
+    assert cli.main(["login", "azure"]) == 0
+    saved = Settings.load()
+    assert not setup_cli and saved.model == "second" and "fake-token" not in saved.config_path.read_text()
+    provider = onboarding.ChatProvider(saved.base_url, saved.model, saved.api_key)
+    provider.check_chat()
+    provider.check_chat()
+    clock[0] += 580
+    provider.check_chat()
+    assert requests == [
+        "Bearer fake-token-1",
+        "Bearer fake-token-2",
+        "Bearer fake-token-2",
+        "Bearer fake-token-3",
+    ]
+    other = onboarding.ChatProvider("https://other.openai.azure.com", saved.model, saved.api_key)
+    with pytest.raises(onboarding.ProviderError, match="another address"):
+        other.chat([{"role": "user", "content": "hi"}])
+    assert len(auth_calls) == 3
+    assert "fake-token" not in capsys.readouterr().out
+    assert cli.main(["logout"]) == 0 and not Settings.load().model_configured
+
+
+def test_no_azure_cli_allows_switching_to_key(setup_cli, monkeypatch, capsys):
+    monkeypatch.setattr(azure_auth.shutil, "which", lambda name: None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n2\n\n\n"))
+    assert cli.main(["login", "azure"]) == 1
+    output = capsys.readouterr().out
+    assert "Install it from" in output and "Step 1 of 3" in output
     assert not setup_cli and not Settings.load().config_path.exists()
 
 

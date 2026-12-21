@@ -17,6 +17,7 @@ from keyring.errors import KeyringError
 from rich.console import Console
 from rich.markup import escape
 
+from pl_agent import azure_auth
 from pl_agent.config import Settings
 from pl_agent.providers import (
     CLAUDE,
@@ -24,6 +25,7 @@ from pl_agent.providers import (
     GEMINI,
     OPENAI,
     ChatProvider,
+    ProviderError,
     azure_endpoint,
     canonical_url,
     host_of,
@@ -73,7 +75,9 @@ PROVIDERS = {
     "ollama": Provider(
         "Ollama", Settings.base_url, "", (Settings.model,), LOCAL, "runs on your computer, free, no key"
     ),
-    "azure": Provider("Azure OpenAI", "", "", (), MORE, "your own deployment on Azure", own_endpoint=True),
+    "azure": Provider(
+        "Azure OpenAI", "", "", (), MORE, "sign in with Microsoft or use an API key", own_endpoint=True
+    ),
     "openrouter": Provider(
         "OpenRouter",
         "https://openrouter.ai/api/v1",
@@ -363,6 +367,8 @@ def _parse_endpoint(text: str, *, azure: bool = False) -> tuple[str, str]:
         raise ValueError("Remove everything after ? or # in the address.")
     if parts.scheme == "http" and not _private_host(host):
         raise ValueError("Use an https:// address so your key isn't sent unencrypted.")
+    if azure:
+        raise ValueError("Use the Azure OpenAI or Foundry endpoint. For a gateway, choose Other address.")
     path = parts.path.rstrip("/").removesuffix("/chat/completions").rstrip("/")
     return f"{parts.scheme}://{parts.netloc}{path}", ""
 
@@ -424,6 +430,27 @@ def _try_list_models(url: str, key: str) -> list[str]:
         client.client.close()
 
 
+def _azure_target(console: Console) -> tuple[str, str, str] | None:
+    while True:
+        console.print(
+            "\n[bold]Connect to Azure OpenAI[/]\n"
+            "  1. Sign in with Microsoft  [dim]Find my deployments automatically (Azure CLI)[/]\n"
+            "  2. I have an API key      [dim]Use an endpoint or project address[/]"
+        )
+        choice = console.input("Your choice (Enter to go back): ").strip().lower()
+        if not choice or choice in ("q", "back"):
+            return None
+        if choice in ("2", "key", "api key"):
+            return _guided_endpoint(console, azure=True)
+        if choice in ("1", "sign in", "microsoft"):
+            try:
+                return azure_auth.sign_in(console)
+            except azure_auth.AzureLoginError as exc:
+                console.print(str(exc), markup=False)
+        else:
+            console.print("Type 1 to sign in or 2 to use a key.")
+
+
 def _guided_endpoint(console: Console, *, azure: bool) -> tuple[str, str, str] | None:
     """Walk through address, key and model. Returns (url, key, model); None means go back."""
     if azure:
@@ -435,7 +462,7 @@ def _guided_endpoint(console: Console, *, azure: bool) -> tuple[str, str, str] |
         )
         example, hint = (
             "https://my-resource.openai.azure.com",
-            "paste the endpoint, or just the resource name",
+            "paste the OpenAI endpoint, Foundry project URL or resource name",
         )
     else:
         console.print(
@@ -494,16 +521,18 @@ def _api_detail(response: httpx.Response, key: str) -> str:
     return text.replace(key, "[hidden]")[:160] if key else text[:160]
 
 
-def _check_chat(url: str, model: str, key: str, console: Console) -> bool:
+def _check_chat(url: str, model: str, key: str, console: Console, effort: str = "") -> bool:
     """Send one tiny message so problems show up now, in plain words, instead of mid-chat."""
-    client = ChatProvider(url, model, key, timeout=90)
+    client = ChatProvider(url, model, key, timeout=90, azure_reasoning_effort=effort)
     host = host_of(url)
     try:
         client.check_chat()
         return True
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
-        if code == 401:
+        if client.microsoft and code in (401, 403):
+            message = "Check that your Microsoft account has access to use this Azure OpenAI deployment."
+        elif code == 401:
             message = f"{host} didn't accept that key. Check you copied all of it, then try again."
         elif code == 402:
             message = f"{host} says your account needs credit. Add a payment method or top up on its website."
@@ -518,10 +547,14 @@ def _check_chat(url: str, model: str, key: str, console: Console) -> bool:
         elif code >= 500:
             message = f"{host} is having trouble (HTTP {code}). Try again in a minute."
         else:
-            detail = _api_detail(exc.response, key)
+            detail = _api_detail(
+                exc.response, exc.request.headers.get("Authorization", "").removeprefix("Bearer ") or key
+            )
             message = f"{host} rejected the test message (HTTP {code})." + (
                 f" It said: {detail}" if detail else ""
             )
+    except (azure_auth.AzureLoginError, ProviderError) as exc:
+        message = str(exc)
     except httpx.RequestError:
         message = f"Couldn't reach {host}. Check the address and your internet connection."
     except httpx.InvalidURL:
@@ -587,7 +620,7 @@ def _login(s: Settings, console: Console, *, session: bool, preselect: str | Non
         return False
     console.print("[bold]Welcome to Premier League Agent[/]")
     console.print(
-        "Use your own API key for cloud AI, or use a local model for free. Cloud providers receive "
+        "Sign in with Microsoft for Azure, use an API key, or run a local model for free. Cloud providers receive "
         "your questions and football data. API usage may cost extra even if you pay for a chat subscription."
     )
     choices = {str(i): name for i, name in enumerate(PROVIDERS, 1)}
@@ -606,7 +639,7 @@ def _login(s: Settings, console: Console, *, session: bool, preselect: str | Non
         provider = PROVIDERS[name]
         url, key = provider.url, "ollama"
         if provider.own_endpoint:
-            target = _guided_endpoint(console, azure=name == "azure")
+            target = _azure_target(console) if name == "azure" else _guided_endpoint(console, azure=False)
             if not target:
                 continue
             url, key, model = target
@@ -621,10 +654,12 @@ def _login(s: Settings, console: Console, *, session: bool, preselect: str | Non
                 continue
         if provider.keys_page or provider.own_endpoint:
             console.print(f"Testing the connection with one tiny message to {escape(model)}...")
-            if not _check_chat(url, model, key, console):
+            if not _check_chat(url, model, key, console, s.azure_reasoning_effort):
                 continue
         reference = "" if provider.own_endpoint else "ollama"
-        if (provider.keys_page and not provider.own_endpoint) or (provider.own_endpoint and key):
+        if name == "azure" and key.startswith(azure_auth.CLI_PREFIX):
+            reference = key
+        elif provider.keys_page or (provider.own_endpoint and key):
             secret = (
                 json.dumps({"endpoint": canonical_url(url), "key": key}) if provider.own_endpoint else key
             )

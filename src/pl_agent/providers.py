@@ -1,7 +1,8 @@
 """Chat model providers.
 
-Messages and tool calls use the OpenAI chat format internally. Two transports:
+Messages and tool calls use the OpenAI chat format internally.
 
+* Azure OpenAI uses Responses so reasoning models can call functions.
 * OpenAI-compatible ``/chat/completions`` (OpenAI, OpenRouter, Groq, LM Studio,
   vLLM, llama.cpp server, Ollama's /v1 endpoint...).
 * Ollama's native ``/api/chat``, used automatically when the base URL points at
@@ -19,6 +20,8 @@ from dataclasses import dataclass, field
 from urllib.parse import unquote, urlsplit
 
 import httpx
+
+from pl_agent.azure_auth import CLI_PREFIX, AzureCliAuth, AzureLoginError
 
 
 @dataclass
@@ -42,11 +45,14 @@ class Reply:
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
+    response_items: list[dict] = field(default_factory=list, repr=False)
 
     def message(self) -> dict:
         m: dict = {"role": "assistant", "content": self.content or ""}
         if self.tool_calls:
             m["tool_calls"] = [t.to_message() for t in self.tool_calls]
+            if self.response_items:
+                m["_response_items"] = self.response_items
         return m
 
 
@@ -85,18 +91,22 @@ def is_azure(url: str) -> bool:
 def azure_endpoint(text: str) -> tuple[str, str] | None:
     """Turn what a user copies from Azure into (v1 base URL, deployment name or "").
 
-    Accepts a resource endpoint, a v1 URL, or the full target URI shown on a deployment page.
+    Accepts a resource or project endpoint, a v1 URL or the target URI from a deployment page.
     Only https URLs on Azure OpenAI hosts are accepted.
     """
     parts = urlsplit(text.strip())
     host = host_of(text)
-    if parts.scheme != "https" or not host.endswith(AZURE_SUFFIXES):
+    if parts.scheme != "https" or parts.username is not None or not host.endswith(AZURE_SUFFIXES):
         return None
     deployment = ""
     found = re.search(r"/openai/deployments/([^/?#]+)", parts.path)
     if found:
         deployment = unquote(found.group(1))
-    return f"https://{host}/openai/v1", deployment
+    project = re.match(r"^/api/projects/[A-Za-z0-9_-]+(?=/|$)", parts.path)
+    if parts.path.startswith("/api/projects") and not project:
+        raise ValueError("Paste the full Foundry project URL, including the project name.")
+    prefix = project.group() if project else ""
+    return f"https://{host}{prefix}/openai/v1", deployment
 
 
 def canonical_url(url: str) -> str:
@@ -123,6 +133,7 @@ class ChatProvider:
         timeout: float = 900.0,
         num_ctx: int = 16384,
         native_ollama: bool | None = None,
+        azure_reasoning_effort: str = "",
     ):
         self.azure = is_azure(base_url)
         self.base_url = canonical_url(base_url)
@@ -132,10 +143,14 @@ class ChatProvider:
         self.native = is_ollama(self.base_url) if native_ollama is None else native_ollama
         # Some hosted models only accept their default temperature.
         self.send_temperature = not self.azure and self.base_url not in (OPENAI, CLAUDE, GEMINI)
+        self._use_responses = self.azure
+        self.azure_reasoning_effort = "" if azure_reasoning_effort == "auto" else azure_reasoning_effort
         headers = {"Content-Type": "application/json"}
-        if api_key and not self.native:
+        self.microsoft = api_key.startswith(CLI_PREFIX)
+        auth = AzureCliAuth(api_key) if self.microsoft else None
+        if api_key and not self.native and not self.microsoft:
             headers["Authorization"] = f"Bearer {api_key}"
-        self.client = httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0), headers=headers)
+        self.client = httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0), headers=headers, auth=auth)
 
     # -- public ---------------------------------------------------------------
 
@@ -150,8 +165,14 @@ class ChatProvider:
             if self.native:
                 return self._ollama(messages, tools, on_token, temperature)
             return self._openai(messages, tools, on_token, temperature)
+        except AzureLoginError as e:
+            raise ProviderError(str(e)) from None
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
+            if self.microsoft and status in (401, 403):
+                raise ProviderError(
+                    "Microsoft access denied. Check your Azure OpenAI permissions and run 'pl-agent login azure'."
+                ) from None
             if status in (401, 403):
                 raise ProviderError("Access denied. Run 'pl-agent login' to check your API key.") from None
             if status == 429:
@@ -159,8 +180,9 @@ class ChatProvider:
                     "Usage limit reached. Check your provider's billing or try later."
                 ) from None
             body = e.response.text if e.response.is_stream_consumed else ""
-            if self.api_key:
-                body = body.replace(self.api_key, "[redacted]")
+            credential = e.request.headers.get("Authorization", "").removeprefix("Bearer ") or self.api_key
+            if credential:
+                body = body.replace(credential, "[redacted]")
             raise ProviderError(f"{self.model} at {self.base_url}: HTTP {status}: {body[:500]}") from None
         except httpx.HTTPError as e:
             raise ProviderError(f"could not reach {self.base_url} ({type(e).__name__}: {e})") from None
@@ -182,7 +204,13 @@ class ChatProvider:
     def check_chat(self) -> None:
         """One tiny request that proves the URL, key and model name all work together."""
         send = self._ollama if self.native else self._openai
-        send([{"role": "user", "content": "Reply with just: ok"}], None, None, 0)
+        tools = None
+        if self.azure:
+            # Azure may accept plain chat but reject the tool definitions sent on every turn.
+            from pl_agent.tools import REGISTRY
+
+            tools = [REGISTRY["gameweek_info"].schema()]
+        send([{"role": "user", "content": "Reply with just: ok"}], tools, None, 0)
 
     def ping(self) -> str:
         """Cheap connectivity check; returns a short description."""
@@ -206,6 +234,21 @@ class ChatProvider:
     # -- OpenAI-compatible -------------------------------------------------------
 
     def _openai(self, messages, tools, on_token, temperature) -> Reply:
+        if self._use_responses:
+            try:
+                return self._responses(messages, tools, on_token)
+            except json.JSONDecodeError:
+                raise ProviderError("Could not read the Azure response. Check the endpoint.") from None
+            except httpx.HTTPStatusError as e:
+                # Some older deployments only serve Chat Completions. Never replay
+                # an in-progress Responses tool loop on a different protocol.
+                if (
+                    self.azure_reasoning_effort
+                    or any("_response_items" in m for m in messages)
+                    or not _responses_unsupported(e.response)
+                ):
+                    raise
+                self._use_responses = False
         try:
             return self._openai_request(messages, tools, on_token, temperature)
         except httpx.HTTPStatusError as e:
@@ -214,6 +257,51 @@ class ChatProvider:
                 raise
             self.send_temperature = False
             return self._openai_request(messages, tools, on_token, temperature)
+
+    def _responses(self, messages, tools, on_token) -> Reply:
+        body = {
+            "model": self.model,
+            "input": _responses_input(messages),
+            "store": False,
+            "include": ["reasoning.encrypted_content"],
+        }
+        if self.azure_reasoning_effort:
+            if self.azure_reasoning_effort not in ("minimal", "low", "medium", "high", "xhigh"):
+                raise ProviderError(
+                    "Choose an Azure reasoning effort supported by your deployment, e.g. medium."
+                )
+            body["reasoning"] = {"effort": self.azure_reasoning_effort}
+        if tools:
+            body["tools"] = [{"type": "function", "strict": False, **t["function"]} for t in tools]
+        url = f"{self.base_url}/responses"
+        if not on_token:
+            r = self.client.post(url, json=body)
+            r.raise_for_status()
+            return _from_response(r.json())
+
+        body["stream"] = True
+        with self.client.stream("POST", url, json=body) as r:
+            if r.is_error:
+                r.read()
+            r.raise_for_status()
+            for line in r.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                event = json.loads(payload)
+                kind = event.get("type")
+                if kind in ("response.output_text.delta", "response.refusal.delta"):
+                    on_token(event["delta"])
+                elif kind == "response.completed":
+                    # The final event contains ordered reasoning, complete calls and usage.
+                    return _from_response(event["response"])
+                elif kind in ("response.failed", "response.incomplete", "error"):
+                    raise ProviderError(
+                        "Azure couldn't complete this response. Try again or check the deployment."
+                    )
+        raise ProviderError("The Azure response stream ended before the answer was complete.")
 
     def _openai_request(self, messages, tools, on_token, temperature) -> Reply:
         body: dict = {"model": self.model, "messages": messages}
@@ -316,6 +404,50 @@ class ChatProvider:
                     chunks.append(chunk)
             break
         return _from_ollama(chunks)
+
+
+def _responses_unsupported(response: httpx.Response) -> bool:
+    if response.status_code in (405, 501):
+        return True
+    if response.status_code not in (400, 404):
+        return False
+    detail = response.text.lower()
+    return (
+        "operationnotsupported" in detail
+        or "model not supported" in detail
+        or ("responses" in detail and ("not supported" in detail or "does not support" in detail))
+    )
+
+
+def _responses_input(messages: list[dict]) -> list[dict]:
+    items = []
+    for m in messages:
+        if "_response_items" in m:
+            # Replay encrypted reasoning and function calls together, in their original order.
+            items.extend(m["_response_items"])
+        elif m["role"] == "tool":
+            items.append(
+                {"type": "function_call_output", "call_id": m["tool_call_id"], "output": m["content"]}
+            )
+        else:
+            items.append({"role": m["role"], "content": m["content"]})
+    return items
+
+
+def _from_response(data: dict) -> Reply:
+    if data.get("status", "completed") != "completed" or not isinstance(data.get("output"), list):
+        raise ProviderError("Azure didn't return a complete response. Check the deployment and try again.")
+    text, calls = [], []
+    for item in data["output"]:
+        if item["type"] == "function_call":
+            calls.append(ToolCall(item["call_id"], item["name"], _parse_args(item["arguments"])))
+        elif item["type"] == "message":
+            for part in item["content"]:
+                if part["type"] == "output_text":
+                    text.append(part["text"])
+                elif part["type"] == "refusal":
+                    text.append(part["refusal"])
+    return Reply("".join(text), calls, data.get("usage") or {}, data["output"] if calls else [])
 
 
 def _id() -> str:

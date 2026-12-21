@@ -43,6 +43,14 @@ def test_detects_ollama():
             ("https://my-res.services.ai.azure.com/openai/v1", ""),
         ),
         (
+            "https://my-res.services.ai.azure.com/api/projects/my-team",
+            ("https://my-res.services.ai.azure.com/api/projects/my-team/openai/v1", ""),
+        ),
+        (
+            "https://my-res.services.ai.azure.com/api/projects/my-team/openai/v1/responses",
+            ("https://my-res.services.ai.azure.com/api/projects/my-team/openai/v1", ""),
+        ),
+        (
             "https://my-res.openai.azure.com/openai/deployments/fine%20tuned/chat/completions?api-version=2025-01-01",
             ("https://my-res.openai.azure.com/openai/v1", "fine tuned"),
         ),
@@ -57,20 +65,125 @@ def test_azure_endpoint_accepts_what_users_copy_and_nothing_else(text, expected)
     assert azure_endpoint(text) == expected
 
 
+def azure_reply(text):
+    return {
+        "status": "completed",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+    }
+
+
 def test_azure_uses_v1_path_without_temperature_and_never_ollama_protocol():
     seen = {}
 
     def handler(req):
         seen.update(url=str(req.url), body=json.loads(req.content), auth=req.headers["authorization"])
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx.Response(200, json=azure_reply("ok"))
 
     p = provider_with(handler, "https://ollama-lab.openai.azure.com")
     assert p.azure and not p.native and not is_ollama(p.base_url)
     assert p.chat([{"role": "user", "content": "x"}]).content == "ok"
-    assert seen["url"] == "https://ollama-lab.openai.azure.com/openai/v1/chat/completions"
+    assert seen["url"] == "https://ollama-lab.openai.azure.com/openai/v1/responses"
     assert seen["body"]["model"] == "m" and "temperature" not in seen["body"]
+    assert "reasoning" not in seen["body"] and "reasoning_effort" not in seen["body"]
     assert seen["auth"] == "Bearer key"
     assert p.ping() == "ok (deployment m answered)"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_azure_responses_replays_reasoning_and_parallel_calls(stream):
+    bodies = []
+    tools = [{"type": "function", "function": {"name": "fixtures", "parameters": {"type": "object"}}}]
+    output = [
+        {"type": "reasoning", "id": "rs1", "summary": [], "encrypted_content": "opaque"},
+        {
+            "type": "function_call",
+            "id": "fc1",
+            "call_id": "a",
+            "name": "fixtures",
+            "arguments": '{"team":"ARS"}',
+        },
+        {
+            "type": "function_call",
+            "id": "fc2",
+            "call_id": "b",
+            "name": "fixtures",
+            "arguments": '{"team":"AVL"}',
+        },
+    ]
+
+    def handler(req):
+        assert req.url.path == "/api/projects/team/openai/v1/responses"
+        body = json.loads(req.content)
+        bodies.append(body)
+        assert body["store"] is False and "reasoning.encrypted_content" in body["include"]
+        assert body["reasoning"] == {"effort": "high"} and "reasoning_effort" not in body
+        assert body["tools"] == [{"type": "function", "strict": False, **tools[0]["function"]}]
+        data = {"status": "completed", "output": output} if len(bodies) == 1 else azure_reply("done")
+        if body.get("stream"):
+            events = [{"type": "response.reasoning_summary_text.delta", "delta": "not chat text"}]
+            if len(bodies) == 2:
+                events.append({"type": "response.output_text.delta", "delta": "done"})
+            events.append({"type": "response.completed", "response": data})
+            return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+        return httpx.Response(200, json=data)
+
+    p = provider_with(handler, "https://example.services.ai.azure.com/api/projects/team")
+    p.azure_reasoning_effort = "high"
+    tokens = []
+    callback = tokens.append if stream else None
+    messages = [{"role": "user", "content": "fixtures"}]
+    reply = p.chat(messages, tools, callback)
+    assert [t.arguments for t in reply.tool_calls] == [{"team": "ARS"}, {"team": "AVL"}]
+    messages.append(reply.message())
+    for call in reply.tool_calls:
+        messages.append({"role": "tool", "tool_call_id": call.id, "content": "stats"})
+    assert p.chat(messages, tools, callback).content == "done"
+    assert tokens == (["done"] if stream else [])
+    assert bodies[1]["input"] == [
+        messages[0],
+        *output,
+        {"type": "function_call_output", "call_id": "a", "output": "stats"},
+        {"type": "function_call_output", "call_id": "b", "output": "stats"},
+    ]
+
+
+def test_chat_only_azure_deployment_uses_legacy_transport():
+    paths = []
+
+    def handler(req):
+        paths.append(req.url.path)
+        if req.url.path.endswith("/responses"):
+            return httpx.Response(400, json={"error": {"code": "OperationNotSupported"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    p = provider_with(handler, "https://legacy.openai.azure.com")
+    p.check_chat()
+    assert p.chat([{"role": "user", "content": "hi"}]).content == "ok"
+    assert paths == ["/openai/v1/responses", "/openai/v1/chat/completions", "/openai/v1/chat/completions"]
+
+
+def test_incomplete_azure_stream_fails_instead_of_replaying_partial_answer():
+    def handler(req):
+        return httpx.Response(200, text='data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+
+    p = provider_with(handler, "https://example.openai.azure.com")
+    tokens = []
+    with pytest.raises(ProviderError, match="stream ended"):
+        p.chat([{"role": "user", "content": "hi"}], on_token=tokens.append)
+    assert tokens == ["partial"]
+
+
+def test_azure_unrelated_reasoning_error_is_not_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(400, json={"error": {"param": "reasoning_effort", "message": "Invalid effort"}})
+
+    p = provider_with(handler, "https://example.openai.azure.com")
+    with pytest.raises(ProviderError, match="Invalid effort"):
+        p.chat([{"role": "user", "content": "hi"}], tools=[{"type": "function", "function": {"name": "t"}}])
+    assert len(calls) == 1
 
 
 def test_endpoint_that_rejects_temperature_is_retried_once_without_it():

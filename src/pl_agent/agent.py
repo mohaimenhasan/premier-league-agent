@@ -145,7 +145,12 @@ class Agent:
         self.data = data or Data(HttpCache(self.s.cache_dir))
         self.ctx = make_ctx(self.s, self.data)
         self.provider = provider or ChatProvider(
-            self.s.base_url, self.s.model, self.s.api_key, self.s.request_timeout, self.s.num_ctx
+            self.s.base_url,
+            self.s.model,
+            self.s.api_key,
+            self.s.request_timeout,
+            self.s.num_ctx,
+            azure_reasoning_effort=self.s.azure_reasoning_effort,
         )
         if reviewer is None and self.s.escalate_model:
             reviewer = ChatProvider(
@@ -154,6 +159,7 @@ class Agent:
                 self.s.reviewer_key,
                 self.s.request_timeout,
                 self.s.num_ctx,
+                azure_reasoning_effort=self.s.azure_reasoning_effort,
             )
         self.reviewer = reviewer
         self.on_event = on_event or (lambda kind, payload: None)
