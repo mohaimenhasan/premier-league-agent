@@ -23,6 +23,7 @@ dependencies = [
   "rich>=13.7",
   "rapidfuzz>=3.9",
   "pulp>=2.8",
+  "highspy>=1.7",
   "mcp>=1.2",
 ]
 
@@ -50,4 +51,4 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
-ignore = ["E501"]
+ignore = ["E501", "B905", "E731"]

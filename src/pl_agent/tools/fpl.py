@@ -1,0 +1,916 @@
+"""Fantasy Premier League tools."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from pl_agent import optimizer as opt
+from pl_agent import projections as pj
+from pl_agent.sources import POSITIONS, STATUS
+from pl_agent.tools import Ctx, ToolError, find_players, resolve_player, resolve_team, tool
+
+SRC = "fantasy.premierleague.com"
+XP_NOTE = (
+    "xp = this tool's expected points (component model: minutes, xG/xA, clean-sheet odds, bonus, defensive "
+    "contributions); fpl_ep_next = FPL's own projection. Both are estimates."
+)
+POS_FILTER = {
+    "gk": 1,
+    "gkp": 1,
+    "goalkeeper": 1,
+    "keeper": 1,
+    "def": 2,
+    "defender": 2,
+    "mid": 3,
+    "midfielder": 3,
+    "fwd": 4,
+    "forward": 4,
+    "striker": 4,
+}
+
+
+def _price(p: dict) -> float:
+    return p["now_cost"] / 10
+
+
+def _pos(p: dict) -> str:
+    return POSITIONS[p["element_type"]]
+
+
+def _dt(s: str | None) -> datetime | None:
+    return datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
+
+
+def _fmt_dt(s: str | None) -> str | None:
+    d = _dt(s)
+    return d.strftime("%a %d %b %Y %H:%M UTC") if d else None
+
+
+def _until(s: str | None) -> str | None:
+    d = _dt(s)
+    if not d:
+        return None
+    secs = (d - datetime.now(timezone.utc)).total_seconds()
+    if secs < 0:
+        return "passed"
+    days, rem = divmod(int(secs), 86400)
+    return f"{days}d {rem // 3600}h"
+
+
+def _availability(p: dict) -> dict:
+    out = {"status": STATUS.get(p["status"], p["status"])}
+    if p.get("chance_of_playing_next_round") is not None:
+        out["chance_next_gw"] = f"{p['chance_of_playing_next_round']}%"
+    if p.get("news"):
+        out["news"] = p["news"]
+    return out
+
+
+def _row(ctx: Ctx, p: dict, model: pj.Model | None = None) -> dict:
+    teams = ctx.data.teams()
+    r = {
+        "player": p["web_name"],
+        "id": p["id"],
+        "team": teams[p["team"]]["short_name"],
+        "pos": _pos(p),
+        "price": _price(p),
+        "owned": f"{p['selected_by_percent']}%",
+        "form": float(p["form"]),
+        "total_pts": p["total_points"],
+    }
+    if model:
+        x = model.xp.get(p["id"], {})
+        r["xp_next"] = x.get("by_event", {}).get(model.events[0]) if model.events else None
+        r[f"xp_{len(model.events)}gw"] = x.get("total")
+    if p["status"] != "a":
+        r["availability"] = _availability(p)
+    return r
+
+
+def _model(ctx: Ctx, horizon: int = 5) -> pj.Model:
+    return pj.get_model(ctx.data, max(1, min(horizon, 8)))
+
+
+# ---------------------------------------------------------------------------
+@tool(
+    "gameweek_info",
+    "Current season and gameweek: deadline for the next gameweek, whether the current one is "
+    "finished, price-change times, chip windows, and upcoming blank/double gameweeks.",
+    "core",
+    sources=[SRC],
+)
+def gameweek_info(ctx: Ctx) -> dict:
+    d = ctx.data
+    cur, nxt = d.current_event(), d.next_event()
+    bs = d.bootstrap()
+    out = {"season": d.season_label(), "now": datetime.now(timezone.utc).strftime("%a %d %b %Y %H:%M UTC")}
+    if cur:
+        out["current_gameweek"] = {
+            "id": cur["id"],
+            "finished": cur["finished"],
+            "average_score": cur.get("average_entry_score"),
+            "highest_score": cur.get("highest_score"),
+        }
+    if nxt:
+        out["next_gameweek"] = {
+            "id": nxt["id"],
+            "deadline": _fmt_dt(nxt["deadline_time"]),
+            "time_left": _until(nxt["deadline_time"]),
+        }
+    deadlines = bs.get("game_config", {}).get("settings", {}).get("price_change_deadlines") or []
+    upcoming = [x for x in deadlines if _dt(x) and _dt(x) > datetime.now(timezone.utc)]
+    if upcoming:
+        out["next_price_change"] = _fmt_dt(upcoming[0])
+    out["chip_windows"] = [
+        f"{c['name']}: GW{c['start_event']}-{c['stop_event']}" for c in bs.get("chips", [])
+    ]
+    # blanks / doubles in the next 8 gameweeks
+    if nxt:
+        counts: dict[int, dict[int, int]] = {}
+        for f in d.fpl.fixtures().data:
+            ev = f.get("event")
+            if ev and nxt["id"] <= ev < nxt["id"] + 8:
+                for t in (f["team_h"], f["team_a"]):
+                    counts.setdefault(ev, {}).setdefault(t, 0)
+                    counts[ev][t] += 1
+        teams = d.teams()
+        special = []
+        for ev in sorted(counts):
+            dbl = [teams[t]["short_name"] for t, n in counts[ev].items() if n >= 2]
+            blank = [teams[t]["short_name"] for t in teams if t not in counts[ev]]
+            if dbl or blank:
+                special.append({"gameweek": ev, "double": dbl, "blank": blank})
+        out["blank_and_double_gameweeks"] = special or "none scheduled in the next 8 gameweeks"
+        unscheduled = [f for f in d.fpl.fixtures().data if f.get("event") is None]
+        if unscheduled:
+            out["postponed_fixtures_without_date"] = len(unscheduled)
+    return out
+
+
+@tool(
+    "find_player",
+    "Look up players by name (fuzzy). Returns id, team, position, price and status. Use it when a "
+    "name is ambiguous or misspelled.",
+    "core",
+    {"name": {"type": "string"}},
+    ["name"],
+    sources=[SRC],
+)
+def find_player(ctx: Ctx, name: str) -> dict:
+    teams = ctx.data.teams()
+    res = find_players(ctx.data, name, limit=6)
+    if not res:
+        raise ToolError(f"no FPL player matches {name!r}")
+    return {
+        "matches": [
+            {
+                "id": p["id"],
+                "name": f"{p['first_name']} {p['second_name']}",
+                "web_name": p["web_name"],
+                "team": teams[p["team"]]["name"],
+                "pos": _pos(p),
+                "price": _price(p),
+                "status": STATUS.get(p["status"]),
+                "match_score": round(s),
+            }
+            for p, s in res
+        ]
+    }
+
+
+@tool(
+    "player_profile",
+    "Everything about one FPL player: price, ownership, form, points, xG/xA, availability "
+    "news, set-piece duties, projected points for upcoming fixtures and recent gameweeks.",
+    "fpl",
+    {"player": {"type": "string", "description": "Name or FPL id"}},
+    ["player"],
+    sources=[SRC],
+)
+def player_profile(ctx: Ctx, player: str) -> dict:
+    d = ctx.data
+    p = resolve_player(d, player)
+    teams = d.teams()
+    model = _model(ctx)
+    x = model.xp.get(p["id"], {})
+    out = {
+        "player": f"{p['first_name']} {p['second_name']}",
+        "web_name": p["web_name"],
+        "id": p["id"],
+        "team": teams[p["team"]]["name"],
+        "position": _pos(p),
+        "price": _price(p),
+        "price_change_this_gw": p["cost_change_event"] / 10,
+        "price_change_season": p["cost_change_start"] / 10,
+        "owned_by": f"{p['selected_by_percent']}%",
+        "total_points": p["total_points"],
+        "points_per_game": float(p["points_per_game"]),
+        "form": float(p["form"]),
+        "minutes": p["minutes"],
+        "starts": p.get("starts"),
+        "goals": p["goals_scored"],
+        "assists": p["assists"],
+        "clean_sheets": p["clean_sheets"],
+        "bonus": p["bonus"],
+        "defensive_contribution": p.get("defensive_contribution"),
+        "xg": float(p["expected_goals"]),
+        "xa": float(p["expected_assists"]),
+        "xgi_per_90": float(p["expected_goal_involvements_per_90"]),
+        "availability": _availability(p),
+        "set_pieces": {
+            k: p.get(f"{k}_order")
+            for k in ("penalties", "direct_freekicks", "corners_and_indirect_freekicks")
+            if p.get(f"{k}_order")
+        },
+        "fpl_ep_next": float(p["ep_next"] or 0),
+        "projection": {
+            "total": x.get("total"),
+            "by_gameweek": x.get("by_event"),
+            "fixtures": [
+                {
+                    "gw": f["event"],
+                    "opponent": teams[f["opponent"]]["short_name"] + (" (H)" if f["home"] else " (A)"),
+                    "xp": f["xp"],
+                    "p_start": f["p_start"],
+                    "xmins": f["xmins"],
+                    "p_clean_sheet": f["p_clean_sheet"],
+                    "components": f["components"],
+                }
+                for f in x.get("fixtures", [])[:6]
+            ],
+        },
+        "note": XP_NOTE,
+    }
+    try:
+        hist = d.fpl.element_summary(p["id"]).data.get("history", [])[-5:]
+        out["last_5_gameweeks"] = [
+            {
+                "gw": h["round"],
+                "opponent": teams[h["opponent_team"]]["short_name"],
+                "minutes": h["minutes"],
+                "points": h["total_points"],
+                "goals": h["goals_scored"],
+                "assists": h["assists"],
+                "bonus": h["bonus"],
+                "xg": float(h.get("expected_goals") or 0),
+            }
+            for h in hist
+        ]
+    except Exception:
+        pass
+    return out
+
+
+@tool(
+    "compare_players",
+    "Side-by-side comparison of 2-5 players: price, points, form, xG/xA, ownership, availability "
+    "and projected points.",
+    "fpl",
+    {"players": {"type": "string", "description": "Comma-separated names"}},
+    ["players"],
+    sources=[SRC],
+)
+def compare_players(ctx: Ctx, players: str) -> dict:
+    names = [
+        n.strip() for n in str(players).replace(" vs ", ",").replace(" and ", ",").split(",") if n.strip()
+    ]
+    if not 2 <= len(names) <= 5:
+        raise ToolError("give 2-5 players separated by commas")
+    model = _model(ctx)
+    rows = []
+    for n in names:
+        p = resolve_player(ctx.data, n)
+        r = _row(ctx, p, model)
+        r.update(
+            {
+                "ppg": float(p["points_per_game"]),
+                "minutes": p["minutes"],
+                "goals": p["goals_scored"],
+                "assists": p["assists"],
+                "xg": float(p["expected_goals"]),
+                "xa": float(p["expected_assists"]),
+                "xgi_per_90": float(p["expected_goal_involvements_per_90"]),
+                "bonus": p["bonus"],
+                "fpl_ep_next": float(p["ep_next"] or 0),
+            }
+        )
+        rows.append(r)
+    key = f"xp_{len(model.events)}gw"
+    rows.sort(key=lambda r: r.get(key) or 0, reverse=True)
+    return {"players": rows, "sorted_by": key, "note": XP_NOTE}
+
+
+SORTS = {
+    "xp": "projected points over the horizon",
+    "xp_next": "projected points next gameweek",
+    "value": "projected points per £m over the horizon",
+    "form": "FPL form (average points over the last 30 days)",
+    "total_points": "season points",
+    "points_per_game": "points per game",
+    "xgi_per_90": "expected goal involvements per 90 (min 450 minutes)",
+    "ownership": "selected by %",
+    "differential": "projected points, only players owned by under 10%",
+    "transfers_in": "transfers in this gameweek",
+    "price_rise": "closest to a price rise (official FPL predictor)",
+    "bonus": "season bonus points",
+    "defensive_contribution": "season defensive contribution",
+    "cheapest": "lowest price",
+}
+
+
+@tool(
+    "best_players",
+    "Ranked FPL player list with filters. sort_by: " + ", ".join(SORTS) + ". Filter by position, "
+    "team, max_price. Use for 'best midfielders under 7m', 'differentials', 'who to buy'.",
+    "fpl",
+    {
+        "sort_by": {"type": "string", "enum": list(SORTS)},
+        "position": {"type": "string", "enum": ["GKP", "DEF", "MID", "FWD"]},
+        "team": {"type": "string"},
+        "max_price": {"type": "number", "description": "In £m, e.g. 7.5"},
+        "min_price": {"type": "number"},
+        "include_unavailable": {"type": "boolean"},
+        "horizon": {"type": "integer", "description": "Gameweeks to project (1-8, default 5)"},
+        "limit": {"type": "integer", "description": "Default 10, max 25"},
+    },
+    sources=[SRC],
+)
+def best_players(
+    ctx: Ctx,
+    sort_by: str = "xp",
+    position: str | None = None,
+    team: str | None = None,
+    max_price: float | None = None,
+    min_price: float | None = None,
+    include_unavailable: bool = False,
+    horizon: int = 5,
+    limit: int = 10,
+) -> dict:
+    d = ctx.data
+    sort_by = sort_by if sort_by in SORTS else "xp"
+    model = _model(ctx, horizon)
+    ps = list(d.players().values())
+    if position:
+        et = POS_FILTER.get(position.lower())
+        if not et:
+            raise ToolError("position must be GKP, DEF, MID or FWD")
+        ps = [p for p in ps if p["element_type"] == et]
+    if team:
+        tid = resolve_team(d, team)["id"]
+        ps = [p for p in ps if p["team"] == tid]
+    if max_price is not None:
+        ps = [p for p in ps if _price(p) <= max_price + 1e-9]
+    if min_price is not None:
+        ps = [p for p in ps if _price(p) >= min_price - 1e-9]
+    if not include_unavailable:
+        ps = [
+            p
+            for p in ps
+            if p["status"] not in ("u", "n")
+            and (
+                p.get("chance_of_playing_next_round") is None
+                or p["chance_of_playing_next_round"] > 0
+                or sort_by not in ("xp_next",)
+            )
+        ]
+        ps = [
+            p
+            for p in ps
+            if not (p["status"] in ("i", "s") and model.xp.get(p["id"], {}).get("total", 0) == 0)
+        ]
+    xp = lambda p: model.xp.get(p["id"], {}).get("total", 0.0)  # noqa: E731
+    xpn = lambda p: (
+        model.xp.get(p["id"], {}).get("by_event", {}).get(model.events[0], 0.0) if model.events else 0.0
+    )  # noqa: E731
+    keys = {
+        "xp": xp,
+        "xp_next": xpn,
+        "value": lambda p: xp(p) / _price(p),
+        "form": lambda p: float(p["form"]),
+        "total_points": lambda p: p["total_points"],
+        "points_per_game": lambda p: float(p["points_per_game"]),
+        "xgi_per_90": lambda p: float(p["expected_goal_involvements_per_90"]),
+        "ownership": lambda p: float(p["selected_by_percent"]),
+        "differential": xp,
+        "transfers_in": lambda p: p["transfers_in_event"],
+        "price_rise": lambda p: float(p.get("price_change_percent") or 0),
+        "bonus": lambda p: p["bonus"],
+        "defensive_contribution": lambda p: p.get("defensive_contribution") or 0,
+        "cheapest": lambda p: -_price(p),
+    }
+    if sort_by == "xgi_per_90":
+        ps = [p for p in ps if p["minutes"] >= 450]
+    if sort_by == "differential":
+        ps = [p for p in ps if float(p["selected_by_percent"]) < 10]
+    # primary key, then projected points, then season points (stable, meaningful tie-breaks)
+    ps.sort(key=lambda p: (keys[sort_by](p), xp(p), p["total_points"]), reverse=True)
+    limit = max(1, min(limit, 25))
+    rows = []
+    for p in ps[:limit]:
+        r = _row(ctx, p, model)
+        if sort_by == "value":
+            r["xp_per_m"] = round(xp(p) / _price(p), 2)
+        elif sort_by in (
+            "xgi_per_90",
+            "transfers_in",
+            "price_rise",
+            "bonus",
+            "defensive_contribution",
+            "points_per_game",
+        ):
+            r[sort_by] = keys[sort_by](p)
+        rows.append(r)
+    return {
+        "sorted_by": f"{sort_by} ({SORTS[sort_by]})",
+        "gameweeks": model.events,
+        "players": rows,
+        "note": XP_NOTE,
+    }
+
+
+@tool(
+    "injuries",
+    "Injured, doubtful and suspended players with FPL news and expected return. Optional team filter.",
+    "fpl",
+    {"team": {"type": "string"}},
+    sources=[SRC],
+)
+def injuries(ctx: Ctx, team: str | None = None) -> dict:
+    d = ctx.data
+    teams = d.teams()
+    ps = [
+        p
+        for p in d.players().values()
+        if p["status"] in ("i", "d", "s")
+        or (p.get("chance_of_playing_next_round") not in (None, 100) and p["status"] != "u")
+    ]
+    if team:
+        tid = resolve_team(d, team)["id"]
+        ps = [p for p in ps if p["team"] == tid]
+    ps.sort(key=lambda p: (float(p["selected_by_percent"]), p["total_points"]), reverse=True)
+    rows = []
+    for p in ps[:40]:
+        ret = pj.return_date(p)
+        rows.append(
+            {
+                "player": p["web_name"],
+                "team": teams[p["team"]]["short_name"],
+                "pos": _pos(p),
+                "owned": f"{p['selected_by_percent']}%",
+                **_availability(p),
+                "expected_return": ret.strftime("%d %b %Y") if ret else None,
+                "news_updated": _fmt_dt(p.get("news_added")),
+            }
+        )
+    return {"count": len(ps), "players": rows, "sorted_by": "ownership"}
+
+
+@tool(
+    "fixture_difficulty",
+    "Which teams have the easiest/hardest upcoming fixtures over N gameweeks (default 5). "
+    "Uses FPL's official difficulty and this tool's team-strength model (expected goals for/against, clean-sheet odds). "
+    "rank_by: attack, defence or official.",
+    "fpl",
+    {
+        "gameweeks": {"type": "integer"},
+        "rank_by": {"type": "string", "enum": ["attack", "defence", "official"]},
+        "team": {"type": "string"},
+    },
+    sources=[SRC],
+)
+def fixture_difficulty(
+    ctx: Ctx, gameweeks: int = 5, rank_by: str = "attack", team: str | None = None
+) -> dict:
+    d = ctx.data
+    model = _model(ctx, gameweeks)
+    teams = d.teams()
+    rows = []
+    for tid, t in teams.items():
+        fx = sorted(model.fixtures.get(tid, []), key=lambda f: f.event)
+        n = len(fx)
+        rows.append(
+            {
+                "team": t["name"],
+                "fixtures": n,
+                "run": ", ".join(
+                    f"GW{f.event} {teams[f.opponent]['short_name']}{'(H)' if f.home else '(A)'}" for f in fx
+                ),
+                "avg_official_fdr": round(sum(f.fdr for f in fx) / n, 2) if n else None,
+                "expected_goals_for": round(sum(f.lam_for for f in fx), 2),
+                "expected_goals_against": round(sum(f.lam_against for f in fx), 2),
+                "expected_clean_sheets": round(sum(f.p_clean_sheet for f in fx), 2),
+            }
+        )
+    if team:
+        name = resolve_team(d, team)["name"]
+        rows = [r for r in rows if r["team"] == name]
+    key = {
+        "attack": lambda r: -r["expected_goals_for"],
+        "defence": lambda r: -r["expected_clean_sheets"],
+        "official": lambda r: r["avg_official_fdr"] if r["avg_official_fdr"] is not None else 9,
+    }.get(rank_by, lambda r: -r["expected_goals_for"])
+    rows.sort(key=key)
+    return {
+        "gameweeks": model.events,
+        "ranked_by": rank_by,
+        "teams": rows,
+        "note": "Totals add up doubles and drop blanks. Team strength = recency-weighted xG and goals for/against, "
+        "shrunk to league average, with measured home advantage.",
+    }
+
+
+@tool(
+    "price_changes",
+    "Likely FPL price rises and falls tonight (official FPL price predictor), this gameweek's "
+    "changes so far, and most transferred in/out.",
+    "fpl",
+    sources=[SRC],
+)
+def price_changes(ctx: Ctx) -> dict:
+    d = ctx.data
+    teams = d.teams()
+    ps = list(d.players().values())
+
+    def pred(p):
+        proj = p.get("price_change_projections") or []
+        tonight = next((x for x in proj if x.get("offset") == 0), {})
+        return {
+            "player": p["web_name"],
+            "team": teams[p["team"]]["short_name"],
+            "price": _price(p),
+            "progress": f"{p.get('price_change_percent')}%",
+            "projected_tonight": f"{tonight.get('projected_percent')}%",
+            "likelihood_tonight": tonight.get("likelihood"),
+            "owned": f"{p['selected_by_percent']}%",
+        }
+
+    rise = sorted(
+        [p for p in ps if float(p.get("price_change_percent") or 0) > 0],
+        key=lambda p: float(p["price_change_percent"]),
+        reverse=True,
+    )[:10]
+    fall = sorted(
+        [p for p in ps if float(p.get("price_change_percent") or 0) < 0],
+        key=lambda p: float(p["price_change_percent"]),
+    )[:10]
+    changed = sorted(
+        [p for p in ps if p["cost_change_event"]], key=lambda p: p["cost_change_event"], reverse=True
+    )
+    deadlines = d.bootstrap().get("game_config", {}).get("settings", {}).get("price_change_deadlines") or []
+    nxt = next((x for x in deadlines if _dt(x) and _dt(x) > datetime.now(timezone.utc)), None)
+    return {
+        "next_price_update": _fmt_dt(nxt),
+        "likely_risers": [pred(p) for p in rise],
+        "likely_fallers": [pred(p) for p in fall],
+        "changed_this_gameweek": [
+            {
+                "player": p["web_name"],
+                "team": teams[p["team"]]["short_name"],
+                "price": _price(p),
+                "change": p["cost_change_event"] / 10,
+            }
+            for p in changed[:20]
+        ],
+        "most_transferred_in": [
+            {"player": p["web_name"], "in": p["transfers_in_event"]}
+            for p in sorted(ps, key=lambda p: p["transfers_in_event"], reverse=True)[:5]
+        ],
+        "most_transferred_out": [
+            {"player": p["web_name"], "out": p["transfers_out_event"]}
+            for p in sorted(ps, key=lambda p: p["transfers_out_event"], reverse=True)[:5]
+        ],
+        "note": "progress is FPL's own price-change predictor (100% = change due; likelihood -5..5, negative = fall). "
+        "A projection above 100% is likely but not guaranteed.",
+    }
+
+
+@tool(
+    "gameweek_points",
+    "FPL points so far in a gameweek (default: current): top scorers, and whether bonus points "
+    "have been added yet.",
+    "fpl",
+    {"gameweek": {"type": "integer"}, "limit": {"type": "integer"}},
+    sources=[SRC],
+)
+def gameweek_points(ctx: Ctx, gameweek: int | None = None, limit: int = 15) -> dict:
+    d = ctx.data
+    ev = gameweek or (d.current_event() or {}).get("id")
+    if not ev:
+        raise ToolError("the season hasn't started")
+    live = d.fpl.live(ev).data["elements"]
+    players, teams = d.players(), d.teams()
+    rows = sorted(live, key=lambda e: e["stats"]["total_points"], reverse=True)[: max(1, min(limit, 30))]
+    status = d.fpl.event_status().data
+    return {
+        "gameweek": ev,
+        "top_scorers": [
+            {
+                "player": players[e["id"]]["web_name"],
+                "team": teams[players[e["id"]]["team"]]["short_name"],
+                "points": e["stats"]["total_points"],
+                "minutes": e["stats"]["minutes"],
+                "goals": e["stats"]["goals_scored"],
+                "assists": e["stats"]["assists"],
+                "bonus": e["stats"]["bonus"],
+                "bps": e["stats"]["bps"],
+            }
+            for e in rows
+            if e["id"] in players
+        ],
+        "bonus_status": [
+            {
+                "date": s["date"],
+                "bonus_added": s["bonus_added"],
+                "points": {"r": "confirmed", "p": "provisional", "": "not started"}.get(
+                    s["points"], s["points"]
+                ),
+            }
+            for s in status.get("status", [])
+            if s.get("event") == ev
+        ],
+        "league_status": status.get("leagues"),
+    }
+
+
+# ---- manager tools -----------------------------------------------------------
+
+
+def _latest_picks(ctx: Ctx, team_id: int) -> tuple[int, dict]:
+    d = ctx.data
+    cur = d.current_event()
+    if not cur:
+        raise ToolError("no gameweek has started yet; FPL teams become visible after the first deadline")
+    ev = cur["id"]
+    try:
+        picks = d.fpl.entry_picks(team_id, ev).data
+    except Exception as e:
+        raise ToolError(
+            f"couldn't load picks for team {team_id} in GW{ev} ({e}). Check the team id (the number in your FPL points page URL)."
+        ) from e
+    if picks.get("active_chip") == "freehit" and ev > 1:
+        picks = d.fpl.entry_picks(team_id, ev - 1).data  # free hit squads revert
+    return ev, picks
+
+
+def _selling_prices(ctx: Ctx, team_id: int, squad: list[int]) -> dict[int, int]:
+    players = ctx.data.players()
+    purchase: dict[int, int] = {}
+    try:
+        for t in sorted(ctx.data.fpl.entry_transfers(team_id).data, key=lambda t: t["time"]):
+            purchase[t["element_in"]] = t["element_in_cost"]
+    except Exception:
+        pass
+    out = {}
+    for pid in squad:
+        p = players[pid]
+        buy = purchase.get(pid, p["now_cost"] - p["cost_change_start"])
+        out[pid] = opt.selling_price(buy, p["now_cost"])
+    return out
+
+
+def _chips_left(ctx: Ctx, history: dict) -> list[str]:
+    used = {(c["name"], c["event"]) for c in history.get("chips", [])}
+    nxt = ctx.data.next_event()
+    ev = nxt["id"] if nxt else 39
+    left = []
+    for c in ctx.data.bootstrap().get("chips", []):
+        if c["stop_event"] < ev:
+            continue
+        if any(name == c["name"] and c["start_event"] <= e <= c["stop_event"] for name, e in used):
+            continue
+        left.append(f"{c['name']} (until GW{c['stop_event']})")
+    return left
+
+
+@tool(
+    "fpl_team",
+    "A manager's FPL team by team id (the number in the FPL points page URL): squad, captain, "
+    "points, rank, bank, team value, estimated free transfers, chips left, and projected points.",
+    "fpl",
+    {"team_id": {"type": "integer"}},
+    ["team_id"],
+    sources=[SRC],
+)
+def fpl_team(ctx: Ctx, team_id: int) -> dict:
+    d = ctx.data
+    entry = d.fpl.entry(team_id).data
+    hist = d.fpl.entry_history(team_id).data
+    ev, picks = _latest_picks(ctx, team_id)
+    players = d.players()
+    model = _model(ctx)
+    nxt = d.next_event()
+    eh = picks.get("entry_history", {})
+    squad = []
+    for pk in picks["picks"]:
+        p = players[pk["element"]]
+        r = _row(ctx, p, model)
+        r["role"] = (
+            "captain"
+            if pk["is_captain"]
+            else "vice"
+            if pk["is_vice_captain"]
+            else ("bench" if pk["position"] > 11 else "starter")
+        )
+        squad.append(r)
+    return {
+        "manager": f"{entry.get('player_first_name', '')} {entry.get('player_last_name', '')}".strip(),
+        "team_name": entry.get("name"),
+        "overall_points": entry.get("summary_overall_points"),
+        "overall_rank": entry.get("summary_overall_rank"),
+        "gameweek": ev,
+        "gw_points": eh.get("points"),
+        "transfer_cost_this_gw": eh.get("event_transfers_cost"),
+        "bank": (eh.get("bank") or 0) / 10,
+        "team_value": (eh.get("value") or 0) / 10,
+        "active_chip": picks.get("active_chip"),
+        "free_transfers_next_gw_estimate": opt.free_transfers_from_history(hist, nxt["id"]) if nxt else None,
+        "chips_left": _chips_left(ctx, hist),
+        "squad": squad,
+        "note": XP_NOTE,
+    }
+
+
+@tool(
+    "mini_league",
+    "Classic mini-league standings by league id (top 25).",
+    "fpl",
+    {"league_id": {"type": "integer"}},
+    ["league_id"],
+    sources=[SRC],
+)
+def mini_league(ctx: Ctx, league_id: int) -> dict:
+    data = ctx.data.fpl.classic_league(league_id).data
+    res = data.get("standings", {}).get("results", [])[:25]
+    return {
+        "league": data.get("league", {}).get("name"),
+        "standings": [
+            {
+                "rank": r["rank"],
+                "manager": r["player_name"],
+                "team": r["entry_name"],
+                "team_id": r["entry"],
+                "gw": r["event_total"],
+                "total": r["total"],
+            }
+            for r in res
+        ],
+    }
+
+
+@tool(
+    "captain_picks",
+    "Best captain options for the next gameweek by projected points, with ownership for "
+    "template-vs-differential choices. Give team_id to choose from that squad; otherwise all players.",
+    "fpl",
+    {"team_id": {"type": "integer"}, "limit": {"type": "integer"}},
+    sources=[SRC],
+)
+def captain_picks(ctx: Ctx, team_id: int | None = None, limit: int = 5) -> dict:
+    d = ctx.data
+    model = _model(ctx, 1)
+    players = d.players()
+    pool = [pk["element"] for pk in _latest_picks(ctx, team_id)[1]["picks"]] if team_id else list(players)
+    ev = model.events[0] if model.events else None
+    ranked = sorted(pool, key=lambda pid: model.xp.get(pid, {}).get("by_event", {}).get(ev, 0), reverse=True)
+    rows = []
+    for pid in ranked[: max(1, min(limit, 10))]:
+        r = _row(ctx, players[pid], model)
+        fx = model.xp[pid]["fixtures"]
+        r["fixtures"] = ", ".join(
+            f"{d.teams()[f['opponent']]['short_name']}{'(H)' if f['home'] else '(A)'}"
+            for f in fx
+            if f["event"] == ev
+        )
+        r["p_start"] = round(sum(f["p_start"] for f in fx if f["event"] == ev), 2)
+        r["fpl_ep_next"] = float(players[pid]["ep_next"] or 0)
+        rows.append(r)
+    return {
+        "gameweek": ev,
+        "ranked_by": "projected points next gameweek",
+        "options": rows,
+        "advice": "Captain the highest projection unless chasing rank: a low-owned pick with a similar projection "
+        "gains more if it hauls, but loses more if it blanks.",
+        "note": XP_NOTE,
+    }
+
+
+def _names(ctx: Ctx, s: str | None) -> set[int]:
+    if not s:
+        return set()
+    return {resolve_player(ctx.data, n.strip())["id"] for n in str(s).split(",") if n.strip()}
+
+
+@tool(
+    "plan_transfers",
+    "Optimise an FPL team's transfers, starting XI, bench and captain over the next few "
+    "gameweeks (mixed-integer solver). Needs team_id, or wildcard=true without team_id to build the best "
+    "£100m squad from scratch. Compares the plan with making no transfers.",
+    "fpl",
+    {
+        "team_id": {"type": "integer"},
+        "horizon": {"type": "integer", "description": "Gameweeks to plan (1-8, default 5)"},
+        "max_transfers_per_gw": {"type": "integer", "description": "Default 2"},
+        "free_transfers": {"type": "integer", "description": "Override the estimate"},
+        "bank": {"type": "number", "description": "Override money in the bank, £m"},
+        "wildcard": {"type": "boolean", "description": "Plan as if playing a wildcard now"},
+        "keep": {"type": "string", "description": "Comma-separated players to keep"},
+        "avoid": {"type": "string", "description": "Comma-separated players to avoid"},
+    },
+    sources=[SRC],
+)
+def plan_transfers(
+    ctx: Ctx,
+    team_id: int | None = None,
+    horizon: int = 5,
+    max_transfers_per_gw: int = 2,
+    free_transfers: int | None = None,
+    bank: float | None = None,
+    wildcard: bool = False,
+    keep: str | None = None,
+    avoid: str | None = None,
+) -> dict:
+    d = ctx.data
+    horizon = max(1, min(horizon, 8))
+    model = _model(ctx, horizon)
+    if not model.events:
+        raise ToolError("no upcoming gameweeks to plan")
+    players, teams = d.players(), d.teams()
+    xp = {pid: x["by_event"] for pid, x in model.xp.items()}
+    squad: list[int] = []
+    selling: dict[int, int] = {}
+    bank_t = 1000
+    ft = 1
+    if team_id:
+        _, picks = _latest_picks(ctx, team_id)
+        squad = [pk["element"] for pk in picks["picks"]]
+        selling = _selling_prices(ctx, team_id, squad)
+        bank_t = picks.get("entry_history", {}).get("bank", 0)
+        ft = opt.free_transfers_from_history(d.fpl.entry_history(team_id).data, model.events[0])
+    elif not wildcard:
+        raise ToolError("give team_id, or set wildcard=true to build a squad from scratch")
+    if bank is not None:
+        bank_t = round(bank * 10)
+    if free_transfers is not None:
+        ft = free_transfers
+    o = opt.Options(
+        horizon_events=model.events,
+        free_transfers=ft,
+        bank=bank_t,
+        max_transfers_per_gw=max_transfers_per_gw,
+        wildcard_now=wildcard or not squad,
+        lock=_names(ctx, keep),
+        ban=_names(ctx, avoid),
+    )
+    plan = opt.optimise(players, xp, squad, selling, o)
+    if not plan.gameweeks:
+        raise ToolError(f"solver could not find a plan ({plan.status})")
+    nm = lambda pid: (
+        f"{players[pid]['web_name']} ({teams[players[pid]['team']]['short_name']}, {_pos(players[pid])})"
+    )  # noqa: E731
+    out_gws = []
+    for g in plan.gameweeks:
+        out_gws.append(
+            {
+                "gameweek": g.event,
+                "transfers_out": [
+                    f"{nm(p)} sell £{selling.get(p, players[p]['now_cost']) / 10:.1f}m" for p in g.sell
+                ],
+                "transfers_in": [
+                    f"{nm(p)} £{_price(players[p]):.1f}m, xp {xp[p].get(g.event, 0):.1f}" for p in g.buy
+                ],
+                "free_transfers_available": g.free_transfers_before,
+                "hits": g.hits,
+                "point_cost": -4 * g.hits,
+                "captain": nm(g.captain),
+                "vice": nm(g.vice),
+                "starting_xi": [nm(p) for p in g.xi],
+                "bench_in_order": [nm(p) for p in g.bench],
+                "projected_points": g.xp_xi,
+                "bank_after": g.bank_after / 10,
+            }
+        )
+    result = {
+        "gameweeks": out_gws,
+        "solver_status": plan.status,
+        "free_transfers_used_for_plan": ft,
+        "bank_start": bank_t / 10,
+        "assumptions": "Prices fixed at today's; projections are estimates; future weeks are discounted by 10% "
+        "per week; 1.5 points of value per unused free transfer at the end; -4 per extra transfer.",
+    }
+    if squad and not wildcard:
+        roll = opt.optimise(
+            players,
+            xp,
+            squad,
+            selling,
+            opt.Options(horizon_events=model.events, free_transfers=ft, bank=bank_t, max_transfers_per_gw=0),
+        )
+        if roll.gameweeks:
+            base = sum(g.xp_xi for g in roll.gameweeks)
+            new = sum(g.xp_xi - 4 * g.hits for g in plan.gameweeks)
+            result["vs_no_transfers"] = {
+                "no_transfer_projection": round(base, 2),
+                "plan_projection_after_hits": round(new, 2),
+                "gain": round(new - base, 2),
+            }
+    return result

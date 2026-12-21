@@ -12,7 +12,6 @@ ID links (verified 2026-12-20):
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from functools import cached_property
 from typing import Any
 
 from pl_agent.http import Fetched, HttpCache
@@ -30,7 +29,14 @@ TTL_STATIC = 6 * 3600
 TTL_STANDINGS = 120
 
 POSITIONS = {1: "GKP", 2: "DEF", 3: "MID", 4: "FWD"}
-STATUS = {"a": "available", "d": "doubtful", "i": "injured", "s": "suspended", "u": "unavailable", "n": "not in squad"}
+STATUS = {
+    "a": "available",
+    "d": "doubtful",
+    "i": "injured",
+    "s": "suspended",
+    "u": "unavailable",
+    "n": "not in squad",
+}
 
 
 class FplClient:
@@ -81,7 +87,9 @@ class PulseClient:
     def standings(self, season: int) -> Fetched:
         return self._get(f"v5/competitions/{PL_COMPETITION}/seasons/{season}/standings", TTL_STANDINGS)
 
-    def matches(self, season: int, matchweek: int | None = None, team: int | None = None, limit: int = 100) -> Fetched:
+    def matches(
+        self, season: int, matchweek: int | None = None, team: int | None = None, limit: int = 100
+    ) -> Fetched:
         q = f"v2/matches?competition={PL_COMPETITION}&season={season}&_limit={limit}"
         if matchweek:
             q += f"&matchweek={matchweek}"
@@ -101,7 +109,9 @@ class PulseClient:
     def match_stats(self, match_id: int | str) -> Fetched:
         return self._get(f"v3/matches/{match_id}/stats", TTL_LIVE)
 
-    def player_leaderboard(self, season: int, sort: str, position: str | None = None, limit: int = 10) -> Fetched:
+    def player_leaderboard(
+        self, season: int, sort: str, position: str | None = None, limit: int = 10
+    ) -> Fetched:
         q = f"v3/competitions/{PL_COMPETITION}/seasons/{season}/players/stats/leaderboard?_sort={sort}:desc&_limit={limit}"
         if position:
             q += f"&position={position}"
@@ -114,7 +124,9 @@ class PulseClient:
         )
 
     def player_season_stats(self, season: int, player_id: int | str) -> Fetched:
-        return self._get(f"v1/competitions/{PL_COMPETITION}/seasons/{season}/players/{player_id}/stats", TTL_STANDINGS)
+        return self._get(
+            f"v1/competitions/{PL_COMPETITION}/seasons/{season}/players/{player_id}/stats", TTL_STANDINGS
+        )
 
     def player(self, player_id: int | str) -> Fetched:
         return self._get(f"v1/players/{player_id}", TTL_STATIC)

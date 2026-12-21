@@ -91,11 +91,18 @@ SKILLS = {
 }
 
 
-def tool(name: str, description: str, skill: str, params: dict | None = None, required: list[str] | None = None,
-         sources: list[str] | None = None):
+def tool(
+    name: str,
+    description: str,
+    skill: str,
+    params: dict | None = None,
+    required: list[str] | None = None,
+    sources: list[str] | None = None,
+):
     def deco(fn):
         REGISTRY[name] = Tool(name, description, skill, params or {}, required or [], fn, sources or [])
         return fn
+
     return deco
 
 
@@ -120,29 +127,67 @@ def to_json(obj: Any, max_chars: int | None = None) -> str:
 
 # ---- name resolution ---------------------------------------------------------
 
+
 def norm(s: str) -> str:
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
     return re.sub(r"[^a-z0-9 ]+", " ", s.lower()).strip()
 
 
 TEAM_ALIASES = {
-    "spurs": "tottenham", "tottenham hotspur": "tottenham", "man utd": "man utd", "man united": "man utd",
-    "manchester united": "man utd", "united": "man utd", "mufc": "man utd", "man city": "man city",
-    "manchester city": "man city", "city": "man city", "mcfc": "man city", "wolves": "wolves",
-    "wolverhampton": "wolves", "wolverhampton wanderers": "wolves", "villa": "aston villa", "forest": "nott m forest",
-    "nottingham forest": "nott m forest", "notts forest": "nott m forest", "newcastle united": "newcastle",
-    "toon": "newcastle", "gunners": "arsenal", "the arsenal": "arsenal", "blues": "chelsea", "reds": "liverpool",
-    "hammers": "west ham", "west ham united": "west ham", "palace": "crystal palace", "brighton and hove albion": "brighton",
-    "brighton hove albion": "brighton", "seagulls": "brighton", "cherries": "bournemouth", "afc bournemouth": "bournemouth",
-    "bees": "brentford", "toffees": "everton", "cottagers": "fulham", "saints": "southampton", "foxes": "leicester",
-    "leeds united": "leeds", "black cats": "sunderland", "clarets": "burnley", "ipswich town": "ipswich",
+    # values are FPL's own (normalised) team names
+    "tottenham": "spurs",
+    "tottenham hotspur": "spurs",
+    "thfc": "spurs",
+    "man united": "man utd",
+    "manchester united": "man utd",
+    "united": "man utd",
+    "mufc": "man utd",
+    "manchester city": "man city",
+    "city": "man city",
+    "mcfc": "man city",
+    "wolverhampton": "wolves",
+    "wolverhampton wanderers": "wolves",
+    "villa": "aston villa",
+    "forest": "nott m forest",
+    "nottingham forest": "nott m forest",
+    "notts forest": "nott m forest",
+    "nottm forest": "nott m forest",
+    "newcastle united": "newcastle",
+    "toon": "newcastle",
+    "gunners": "arsenal",
+    "the blues": "chelsea",
+    "hammers": "west ham",
+    "west ham united": "west ham",
+    "palace": "crystal palace",
+    "brighton and hove albion": "brighton",
+    "brighton hove albion": "brighton",
+    "seagulls": "brighton",
+    "cherries": "bournemouth",
+    "afc bournemouth": "bournemouth",
+    "bees": "brentford",
+    "toffees": "everton",
+    "cottagers": "fulham",
+    "saints": "southampton",
+    "foxes": "leicester",
+    "leeds united": "leeds",
+    "black cats": "sunderland",
+    "clarets": "burnley",
+    "ipswich": "ipswich town",
+    "tractor boys": "ipswich town",
+    "coventry": "coventry city",
+    "sky blues": "coventry city",
+    "hull": "hull city",
+    "tigers": "hull city",
 }
 
 
 def resolve_team(data: Data, name: str) -> dict:
     teams = list(data.teams().values())
-    q = norm(str(name))
-    q = TEAM_ALIASES.get(q, q)
+    raw = norm(str(name))
+    for t in teams:
+        if raw in (norm(t["name"]), norm(t["short_name"])):
+            return t
+    q = TEAM_ALIASES.get(raw, raw)
     for t in teams:
         if q in (norm(t["name"]), norm(t["short_name"])):
             return t
@@ -178,17 +223,27 @@ def find_players(data: Data, name: str, limit: int = 5) -> list[tuple[dict, floa
 
 
 def resolve_player(data: Data, name: str | int) -> dict:
+    """Exact (or near-exact) name match only. Anything weaker raises with suggestions,
+    so the agent never silently answers about the wrong player."""
     players = data.players()
     if isinstance(name, int) or str(name).isdigit():
         p = players.get(int(name))
         if p:
             return p
-    matches = find_players(data, str(name), limit=5)
+    cands = find_players(data, str(name), limit=5)
+    teams = data.teams()
+    opts = "; ".join(
+        f"{p['web_name']} ({teams[p['team']]['short_name']}, id {p['id']})" for p, _ in cands[:4]
+    )
     if not matches:
-        raise ToolError(f"no FPL player matches {name!r}")
-    top, score = matches[0]
-    if len(matches) > 1 and score < 100 and matches[1][1] >= score - 1:
-        opts = "; ".join(f"{p['web_name']} ({data.teams()[p['team']]['short_name']}, id {p['id']})" for p, _ in matches[:4])
+        raise ToolError(f"no current FPL player matches {name!r} (he may have left the Premier League)")
+    top, score = cands[0]
+    if score < 90:
+        raise ToolError(
+            f"no exact match for {name!r} among current FPL players. Closest: {opts}. "
+            "If none is right, the player is probably not in the Premier League this season."
+        )
+    if len(cands) > 1 and score < 100 and cands[1][1] >= score - 1:
         raise ToolError(f"{name!r} is ambiguous: {opts}. Call again with the id.")
     return top
 

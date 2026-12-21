@@ -39,13 +39,21 @@ class Fetched:
 
 
 class HttpCache:
-    def __init__(self, cache_dir: Path, min_interval: float = 0.25, timeout: float = 30.0, client: httpx.Client | None = None):
+    def __init__(
+        self,
+        cache_dir: Path,
+        min_interval: float = 0.25,
+        timeout: float = 30.0,
+        client: httpx.Client | None = None,
+    ):
         self.dir = Path(cache_dir) / "http"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.min_interval = min_interval
         self._last = 0.0
         self._lock = threading.Lock()
-        self.client = client or httpx.Client(timeout=timeout, headers={"User-Agent": USER_AGENT}, follow_redirects=True)
+        self.client = client or httpx.Client(
+            timeout=timeout, headers={"User-Agent": USER_AGENT}, follow_redirects=True
+        )
 
     def _path(self, url: str) -> Path:
         return self.dir / (hashlib.sha256(url.encode()).hexdigest()[:32] + ".json")
@@ -63,7 +71,10 @@ class HttpCache:
     def _write(self, f: Fetched) -> None:
         p = self._path(f.url)
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"url": f.url, "fetched_at": f.fetched_at.isoformat(), "data": f.data}), encoding="utf-8")
+        tmp.write_text(
+            json.dumps({"url": f.url, "fetched_at": f.fetched_at.isoformat(), "data": f.data}),
+            encoding="utf-8",
+        )
         tmp.replace(p)
 
     def get(self, url: str, ttl: float, allow_stale_on_error: bool = True) -> Fetched:

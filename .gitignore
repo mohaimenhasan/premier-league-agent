@@ -4,3 +4,10 @@ __pycache__/
 .cache/
 .env
 *.log
+.cache-dev/
+.dev_*.py
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
