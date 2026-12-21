@@ -64,3 +64,20 @@ def test_every_tool_has_a_valid_schema():
         assert set(t.required) <= set(t.params)
         for spec in t.params.values():
             assert spec.get("type") in ("string", "integer", "number", "boolean")
+
+
+def test_zero_for_optional_numbers_means_default():
+    from pl_agent.tools import Tool
+
+    seen = {}
+    t = Tool(
+        "t",
+        "test tool for argument cleaning",
+        "core",
+        {"max_price": {"type": "number"}, "limit": {"type": "integer"}, "n": {"type": "integer"}},
+        [],
+        lambda ctx, **kw: seen.update(kw) or {},
+        zero_ok=["n"],
+    )
+    t.run(None, {"max_price": 0, "limit": "0", "n": 0, "unknown": 1})
+    assert seen == {"n": 0}

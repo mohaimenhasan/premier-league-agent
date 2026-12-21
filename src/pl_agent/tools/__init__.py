@@ -41,6 +41,8 @@ class Tool:
     sources: list[str] = field(default_factory=list)
     # optional overrides the model should only pass when the user actually said the value
     user_only: list[str] = field(default_factory=list)
+    # numeric params where 0 is a real value (otherwise 0 means "not given")
+    zero_ok: list[str] = field(default_factory=list)
 
     def schema(self) -> dict:
         return {
@@ -70,6 +72,9 @@ class Tool:
                     v = v.lower() in ("1", "true", "yes")
             except (TypeError, ValueError):
                 raise ToolError(f"argument {k!r} must be {t}") from None
+            # small models fill optional numbers with 0 (max_price=0, limit=0): treat as "use the default"
+            if t in ("integer", "number") and v <= 0 and k not in self.required and k not in self.zero_ok:
+                continue
             clean[k] = v
         missing = [r for r in self.required if r not in clean]
         if missing:
@@ -101,10 +106,19 @@ def tool(
     required: list[str] | None = None,
     sources: list[str] | None = None,
     user_only: list[str] | None = None,
+    zero_ok: list[str] | None = None,
 ):
     def deco(fn):
         REGISTRY[name] = Tool(
-            name, description, skill, params or {}, required or [], fn, sources or [], user_only or []
+            name,
+            description,
+            skill,
+            params or {},
+            required or [],
+            fn,
+            sources or [],
+            user_only or [],
+            zero_ok or [],
         )
         return fn
 

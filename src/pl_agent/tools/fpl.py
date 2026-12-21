@@ -836,6 +836,7 @@ def _names(ctx: Ctx, s: str | None) -> set[int]:
     },
     sources=[SRC],
     user_only=["free_transfers", "bank"],
+    zero_ok=["max_transfers_per_gw", "bank"],
 )
 def plan_transfers(
     ctx: Ctx,
