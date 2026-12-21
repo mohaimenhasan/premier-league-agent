@@ -7,13 +7,15 @@ Config file: ~/.config/pl-agent/config.toml (or $PL_AGENT_CONFIG), e.g.
     api_key = "ollama"
     escalate_model = ""          # optional stronger model for the review pass
     escalate_base_url = ""       # defaults to base_url
-    escalate_api_key = ""        # defaults to api_key
+    escalate_api_key = ""        # defaults to api_key only at the same endpoint
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import tempfile
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -35,19 +37,27 @@ def _default_cache() -> Path:
 
 @dataclass
 class Settings:
+    model_configured = False
     base_url: str = "http://localhost:11434/v1"
     model: str = "nemotron-3-nano:4b"
-    api_key: str = "ollama"
+    api_key: str = field(default="ollama", repr=False)
     team_id: int = 0  # your FPL team id (pl-agent connect)
     escalate_model: str = ""
     escalate_base_url: str = ""
-    escalate_api_key: str = ""
+    escalate_api_key: str = field(default="", repr=False)
     max_steps: int = 8
     max_tool_chars: int = 4000
     num_ctx: int = 16384
     request_timeout: float = 900.0
     cache_dir: Path = field(default_factory=_default_cache)
     config_path: Path = field(default_factory=lambda: _default_home() / "config.toml")
+
+    @property
+    def reviewer_key(self) -> str:
+        reviewer_url = self.escalate_base_url or self.base_url
+        return self.escalate_api_key or (
+            self.api_key if reviewer_url.rstrip("/") == self.base_url.rstrip("/") else ""
+        )
 
     @classmethod
     def load(cls) -> Settings:
@@ -64,6 +74,8 @@ class Settings:
         return s
 
     def _apply(self, data: dict) -> None:
+        if data.keys() & {"base_url", "model", "api_key"}:
+            self.model_configured = True
         for f in fields(self):
             if f.name in data:
                 cur = getattr(self, f.name)
@@ -75,3 +87,23 @@ class Settings:
                 elif isinstance(cur, Path):
                     val = Path(os.path.expanduser(str(val)))
                 setattr(self, f.name, val)
+
+    def save(self, updates: dict[str, str | int | None]) -> None:
+        """Update top-level settings together, preserving unrelated settings and comments."""
+        path = self.config_path
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        for key, value in updates.items():
+            if key not in self.__dataclass_fields__:
+                raise ValueError(f"unknown setting {key!r}")
+            lines = [line for line in lines if line.split("=", 1)[0].strip() != key]
+            if value is not None:
+                lines.insert(0, f"{key} = {json.dumps(value, ensure_ascii=False)}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        f = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+        tmp = Path(f.name)
+        try:
+            with f:
+                f.write("\n".join(lines) + "\n")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)

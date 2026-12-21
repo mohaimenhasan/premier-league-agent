@@ -934,7 +934,9 @@ def plan_transfers(
         squad, selling, bank_t, ft = st["squad"], st["selling"], st["bank"], st["ft"]
         wildcard = wildcard or st["unlimited_transfers"]
     elif not wildcard:
-        raise ToolError("give team_id, or set wildcard=true to build a squad from scratch")
+        raise ToolError(
+            f"Give team_id, or set wildcard=true to build a squad from scratch. {account.TEAM_ID_HELP}"
+        )
     if bank is not None:
         bank_t = round(bank * 10)
     if free_transfers is not None:

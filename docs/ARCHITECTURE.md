@@ -23,6 +23,7 @@ answer (+ which tools ran, unsupported numbers, reviewer)
 | Module | Job |
 |---|---|
 | `config.py` | Settings from env vars (`PL_AGENT_*`) > `~/.config/pl-agent/config.toml` > defaults |
+| `onboarding.py` | Interactive provider selection, model discovery and OS key storage. Saved key references only resolve for their original provider. |
 | `http.py` | Disk cache with fetch time, TTLs, retries with backoff, polite rate limit, serves stale cache only if the source is down |
 | `sources.py` | FPL and premierleague.com (Pulselive) clients and the id links between them (FPL `team.code` = PL team id, `player.code` = PL player id, `fixture.code` = PL match id) |
 | `tools/` | The tool registry plus FPL, match, stats and rules tools. Each tool returns small, pre-digested JSON with `as_of` and `source` |
@@ -35,7 +36,7 @@ answer (+ which tools ran, unsupported numbers, reviewer)
 | `account.py` | Your FPL account without a login: the saved team id plus an optional my-team import (exact selling prices, free transfers, chips), stored locally and dropped after the next deadline |
 | `checker.py` | Data-accuracy checks, snapshots, diffs, markdown report |
 | `backtest.py` | Point-in-time model rebuild and scoring |
-| `cli.py` | `chat`, `ask`, `tool`, `tools`, `mcp`, `check`, `backtest`, `connect`, `doctor`, `config` |
+| `cli.py` | `chat`, `ask`, `login`, `logout`, `tool`, `tools`, `mcp`, `check`, `backtest`, `connect`, `doctor`, `config` |
 | `npm/` | The npm launcher (`npx premier-league-agent`): runs the Python CLI through uv, downloading uv first if needed |
 
 ## Design choices

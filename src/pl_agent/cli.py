@@ -31,9 +31,9 @@ num_ctx = {num_ctx}
 HELP_CHAT = """Ask anything about the Premier League or FPL. Examples:
   who should I captain this week?
   best midfielders under 7m for the next 5 gameweeks
-  plan transfers for team 1234567
+  plan my transfers (you can paste your FPL team ID or Points URL when prompted)
   Arsenal's next 3 fixtures   |   league table   |   live scores   |   who's injured at Chelsea?
-Commands: /reset (forget the conversation)  /tools  /model  /help  /exit"""
+Commands: /login (change provider)  /reset (forget the conversation)  /tools  /model  /help  /exit"""
 
 
 def _utf8() -> None:
@@ -55,6 +55,36 @@ def _console():
     from rich.console import Console
 
     return Console(highlight=False)
+
+
+def _interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _login(s: Settings, *, session: bool) -> bool:
+    from pl_agent.onboarding import login
+
+    if not _interactive():
+        print("Run 'pl-agent login' in an interactive terminal.", file=sys.stderr)
+        return False
+    try:
+        return login(s, _console(), session=session)
+    except (KeyboardInterrupt, EOFError):
+        print("\nSetup cancelled.")
+        return False
+    except OSError:
+        print(f"Could not save settings to {s.config_path}. Check write permissions.", file=sys.stderr)
+        return False
+
+
+def cmd_login(s: Settings, args) -> int:
+    return 0 if _login(s, session=False) else 1
+
+
+def cmd_logout(s: Settings, args) -> int:
+    from pl_agent.onboarding import logout
+
+    return 0 if logout(s, _console()) else 1
 
 
 # --------------------------------------------------------------------------- chat / ask
@@ -115,7 +145,7 @@ class Printer:
 def _render(console, answer, streamed: bool) -> None:
     from rich.markdown import Markdown
 
-    if streamed and not answer.reviewed_by:
+    if streamed and not answer.reviewed_by and not answer.needs_team_id:
         if answer.unsupported_numbers:
             console.print(
                 f"[yellow]Note: couldn't match {', '.join(answer.unsupported_numbers[:6])} to live data.[/]"
@@ -155,6 +185,11 @@ def cmd_chat(s: Settings, args) -> int:
         if q == "/tools":
             _print_tools(c)
             continue
+        if q == "/login":
+            if _login(s, session=True):
+                agent = Agent(s, agent.data, on_event=printer)
+                c.print("[dim]Started a new chat. Previous messages were not sent to this provider.[/]")
+            continue
         if q == "/model":
             c.print(
                 f"{s.model} @ {s.base_url}" + (f"; reviewer {s.escalate_model}" if s.escalate_model else "")
@@ -179,10 +214,12 @@ def cmd_chat(s: Settings, args) -> int:
 
 
 def cmd_ask(s: Settings, args) -> int:
+    from pl_agent.account import TEAM_ID_HELP
     from pl_agent.agent import Agent
     from pl_agent.providers import ProviderError
 
     question = " ".join(args.question)
+    retry = f"{TEAM_ID_HELP} Run `pl-agent connect --team-id <id>` and repeat your question."
     if args.json:
         agent = Agent(s, _data(s))
         try:
@@ -193,7 +230,8 @@ def cmd_ask(s: Settings, args) -> int:
         print(
             json.dumps(
                 {
-                    "answer": a.text,
+                    "answer": retry if a.needs_team_id else a.text,
+                    **({"needs_team_id": True} if a.needs_team_id else {}),
                     "tools": a.tools_used,
                     "unsupported_numbers": a.unsupported_numbers,
                     "reviewed_by": a.reviewed_by,
@@ -210,6 +248,18 @@ def cmd_ask(s: Settings, args) -> int:
     agent = Agent(s, _data(s), on_event=printer)
     try:
         a = agent.ask(question, stream=args.stream)
+        while a.needs_team_id:
+            printer.done()
+            if not _interactive():
+                print(retry)
+                return 0
+            _render(c, a, printer.streamed)
+            printer.streamed = False
+            a = agent.ask(c.input("[bold green]Team ID or Points URL>[/] "), stream=args.stream)
+    except (EOFError, KeyboardInterrupt):
+        printer.done()
+        c.print()
+        return 1
     except ProviderError as e:
         printer.done()
         c.print(f"[red]Model error:[/] {e}\n[dim]Run `pl-agent doctor` to check your setup.[/]")
@@ -413,7 +463,7 @@ def cmd_doctor(s: Settings, args) -> int:
             "reviewer model",
             s.escalate_base_url or s.base_url,
             s.escalate_model,
-            s.escalate_api_key or s.api_key,
+            s.reviewer_key,
         ),
     ):
         if not model:
@@ -438,23 +488,6 @@ def cmd_doctor(s: Settings, args) -> int:
     return 0 if ok_all else 1
 
 
-def _config_set(s: Settings, key: str, value: str) -> str:
-    if key not in Settings.__dataclass_fields__:
-        raise SystemExit(f"unknown setting {key!r}")
-    lines = s.config_path.read_text(encoding="utf-8").splitlines() if s.config_path.exists() else []
-    rendered = value if value.isdigit() else json.dumps(value)
-    new = f"{key} = {rendered}"
-    for i, ln in enumerate(lines):
-        if ln.split("=", 1)[0].strip() == key:
-            lines[i] = new
-            break
-    else:
-        lines.append(new)
-    s.config_path.parent.mkdir(parents=True, exist_ok=True)
-    s.config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return new
-
-
 def cmd_connect(s: Settings, args) -> int:
     from pl_agent import account
 
@@ -466,7 +499,7 @@ def cmd_connect(s: Settings, args) -> int:
     if args.forget:
         removed = account.forget(s.cache_dir)
         if s.team_id:
-            _config_set(s, "team_id", "0")
+            s.save({"team_id": 0})
         c.print("Forgot your team id" + (" and imported my-team data." if removed else "."))
         return 0
     team_id = args.team_id or s.team_id
@@ -474,12 +507,9 @@ def cmd_connect(s: Settings, args) -> int:
         try:
             entry = d.fpl.entry(args.team_id).data
         except Exception as e:
-            c.print(
-                f"[red]Couldn't find FPL team {args.team_id}:[/] {e}\n"
-                "Your team id is the number in the URL of your Points page: fantasy.premierleague.com/entry/<id>/event/<gw>"
-            )
+            c.print(f"[red]Couldn't find FPL team {args.team_id}:[/] {e}\n{account.TEAM_ID_HELP}")
             return 1
-        _config_set(s, "team_id", str(args.team_id))
+        s.save({"team_id": args.team_id})
         name = f"{entry.get('player_first_name', '')} {entry.get('player_last_name', '')}".strip()
         c.print(
             f"[green]Connected[/] team {args.team_id}: [bold]{entry.get('name')}[/] ({name}). "
@@ -554,18 +584,26 @@ def cmd_config(s: Settings, args) -> int:
                 "num_ctx",
             )
         }
+        # A config template must not copy API keys from the user's environment.
+        if not s.api_key.startswith("keyring:"):
+            vals["api_key"] = "ollama" if s.api_key == "ollama" else ""
+        vals["escalate_api_key"] = ""
         s.config_path.write_text(CONFIG_TEMPLATE.format(**vals), encoding="utf-8")
         print(f"wrote {s.config_path}")
         return 0
     if args.action == "set":
         if len(args.values) != 2:
             raise SystemExit("usage: pl-agent config set KEY VALUE")
-        print(_config_set(s, *args.values))
+        key, value = args.values
+        if key not in Settings.__dataclass_fields__:
+            raise SystemExit(f"unknown setting {key!r}")
+        s.save({key: int(value) if value.isdigit() else value})
+        print(f"{key} = " + ("[hidden]" if key.endswith("api_key") else value))
         return 0
     shown = {k: str(getattr(s, k)) for k in Settings.__dataclass_fields__}
     for k in ("api_key", "escalate_api_key"):
         if shown[k] and shown[k] not in ("ollama", ""):
-            shown[k] = shown[k][:4] + "..."
+            shown[k] = "[hidden]"
     print(json.dumps(shown, indent=1))
     return 0
 
@@ -581,6 +619,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", help="override the model for this run")
     p.add_argument("--base-url", help="override the API base URL for this run")
     sub = p.add_subparsers(dest="cmd")
+
+    sub.add_parser("login", help="connect or switch your AI provider")
+    sub.add_parser("logout", help="remove saved AI provider keys and settings")
 
     c = sub.add_parser("chat", help="interactive chat (default)")
     c.add_argument("--no-stream", action="store_true")
@@ -636,6 +677,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {
+    "login": cmd_login,
+    "logout": cmd_logout,
     "chat": cmd_chat,
     "ask": cmd_ask,
     "tool": cmd_tool,
@@ -660,6 +703,22 @@ def main(argv: list[str] | None = None) -> int:
         s.base_url = args.base_url
     if not args.cmd:
         args = parser.parse_args([*(argv or sys.argv[1:]), "chat"])
+    if args.cmd in ("chat", "ask", "doctor"):
+        from pl_agent.onboarding import unlock
+
+        can_prompt = args.cmd != "doctor" and not getattr(args, "json", False) and _interactive()
+        if can_prompt and not (s.model_configured or args.model or args.base_url):
+            if not _login(s, session=True):
+                return 0
+        elif s.api_key.startswith("keyring:"):
+            from rich.console import Console
+
+            if not unlock(s, Console(stderr=True)) and not (
+                can_prompt and not args.base_url and _login(s, session=True)
+            ):
+                if getattr(args, "json", False):
+                    print(json.dumps({"error": "Could not open saved API key. Run 'pl-agent login'."}))
+                return 1
     return COMMANDS[args.cmd](s, args) or 0
 
 

@@ -2,7 +2,7 @@ import json
 
 import httpx
 
-from pl_agent.providers import ChatProvider, Reply, ToolCall, _fallback, _to_ollama, is_ollama
+from pl_agent.providers import GEMINI, ChatProvider, Reply, ToolCall, _fallback, _to_ollama, is_ollama
 
 
 def provider_with(handler, base_url):
@@ -74,6 +74,30 @@ def test_openai_streaming_assembles_tool_call_deltas():
     p = provider_with(lambda req: httpx.Response(200, text=body), "https://api.example.com/v1")
     r = p.chat([{"role": "user", "content": "x"}], on_token=lambda t: None)
     assert r.tool_calls[0].name == "fixtures" and r.tool_calls[0].arguments == {"team": "ARS"}
+
+
+def test_gemini_tool_signature_survives_both_transports():
+    extra = {"google": {"thought_signature": "opaque-value"}}
+    call = {
+        "index": 0,
+        "id": "a",
+        "function": {"name": "fixtures", "arguments": "{}"},
+        "extra_content": extra,
+    }
+
+    def handler(request):
+        body = json.loads(request.content)
+        assert "temperature" not in body
+        message = {"tool_calls": [call]}
+        if body.get("stream"):
+            delta = {"choices": [{"delta": message}]}
+            return httpx.Response(200, text=f"data: {json.dumps(delta)}\n\ndata: [DONE]\n\n")
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    provider = provider_with(handler, GEMINI)
+    for callback in (None, lambda text: None):
+        reply = provider.chat([{"role": "user", "content": "Fixtures"}], on_token=callback)
+        assert reply.message()["tool_calls"][0]["extra_content"] == extra
 
 
 def test_ollama_native_sets_context_and_disables_thinking():
