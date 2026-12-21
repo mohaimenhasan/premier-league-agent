@@ -144,7 +144,49 @@ Claude Code sends about 16,800 tokens of system prompt, which takes roughly 9 mi
   5. Optional: expose `tools/` as an MCP server too.
 - **Milestones:** (1) data clients + cache, (2) 3 tools + agent loop on the local 4B model, (3) solver tool, (4) MCP server, (5) live match mode.
 
-## Open questions for you
-- Python or TypeScript?
-- Just you, or will others use it (affects the FPL terms and hosting)?
-- Is FPL the main focus at first, or general Premier League Q&A from day one?
+## 8. Decisions (2026-12-20)
+
+- **Public, open source, anyone can install it.**
+- **Scope: anything Premier League.** That includes FPL, results, fixtures, table, players, stats, injuries, transfers news, history, rules and live matches. FPL is one skill among several.
+
+### What "public and installable" changes
+
+**No hosted service.** Each user runs their own copy against public endpoints, the same model `fantasypl/mcp` uses. That keeps us out of "redistributing FPL data". We ship code, not data.
+- No API keys required for the core features (FPL + Pulselive are keyless).
+- Optional keyed sources (API-Football, odds) are opt-in via env vars, and each user brings their own key.
+- Cache on the user's machine, respect limits, and send a clear User-Agent.
+- README disclaimer: not affiliated with the Premier League or FPL; personal, non-commercial use; read-only.
+- License: MIT for our code. Don't vendor `sertalpbilal/fpl_optimized` (commercial restrictions); write our own solver or use MIT/BSD-licensed code.
+
+**Bring your own model.** Most users won't have a GPU, so the model must be a config choice:
+- Ollama local (default for privacy/offline, e.g. `nemotron-3-nano:4b`)
+- Ollama `:cloud` models
+- Any OpenAI-compatible or Anthropic-compatible API with the user's own key
+
+Both Ollama APIs (`/v1/chat/completions`, `/v1/messages`) cover all of these, so one provider layer is enough.
+
+**Install in one command.** Options:
+| Ecosystem | Install | Notes |
+|---|---|---|
+| Python | `pipx install premier-league-agent` / `uvx premier-league-agent` | Best for the solver (PuLP ships CBC binaries), pandas for stats |
+| Node | `npm i -g premier-league-agent` / `npx` | Best terminal UI libs (Ink); solver via `javascript-lp-solver` or `highs` WASM |
+
+Also ship the tools as an **MCP server** (`premier-league-agent mcp`), so people can use them from Claude Desktop, VS Code, Copilot, Cursor and similar apps without our chat UI. This gets the most reach for the least extra work.
+
+### "Anything Premier League" = a skill per domain
+Keep the core prompt tiny and load domain instructions only when needed:
+
+| Skill | Tools | Data |
+|---|---|---|
+| FPL | `search_player`, `get_player`, `get_my_team`, `get_league`, `optimize_transfers`, `captain_picks` | FPL API |
+| Matches | `get_fixtures`, `get_live_match`, `get_match_events`, `get_lineups` | FPL `event/live`, Pulselive |
+| Table & form | `get_table`, `get_team_form` | Pulselive / football-data.org |
+| Players & stats | `get_player_stats`, `compare_players` | FPL + Pulselive (Opta) |
+| News & injuries | `get_injuries`, `get_team_news` | FPL `news` fields, premierleague.com |
+| Rules & history | `search_docs` | Bundled notes (FPL rules, PL records) |
+
+A small router picks which skill's tools to show the model on each turn. That keeps the tool list short, which matters a lot on small local models.
+
+## Open questions
+- Python or TypeScript? (Leaning Python: the solver and stats libraries are better, and `uvx` makes install one command.)
+- Name: `premier-league-agent` is free on both PyPI and npm (checked 2026-12-20).
