@@ -18,6 +18,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from urllib.parse import urlparse
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -47,7 +48,7 @@ class Settings:
     escalate_base_url: str = ""
     escalate_api_key: str = field(default="", repr=False)
     max_steps: int = 8
-    max_tool_chars: int = 4000
+    max_tool_chars: int = 0  # 0 = automatic: 4000 for small local models, 16000 for hosted ones
     num_ctx: int = 16384
     request_timeout: float = 900.0
     cache_dir: Path = field(default_factory=_default_cache)
@@ -59,6 +60,16 @@ class Settings:
         return self.escalate_api_key or (
             self.api_key if reviewer_url.rstrip("/") == self.base_url.rstrip("/") else ""
         )
+
+    @property
+    def tool_chars(self) -> int:
+        """How much of each tool result the model sees. Small local models need short inputs;
+        hosted models (and Ollama :cloud models) can take the full evidence."""
+        if self.max_tool_chars > 0:
+            return self.max_tool_chars
+        host = (urlparse(self.base_url).hostname or "").lower()
+        local = host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(".local")
+        return 4000 if local and not self.model.lower().endswith("cloud") else 16000
 
     @classmethod
     def load(cls) -> Settings:

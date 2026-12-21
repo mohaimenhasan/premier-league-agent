@@ -80,9 +80,22 @@ A multi-gameweek mixed-integer program (PuLP with the HiGHS solver), following t
 - **Decisions per gameweek:** squad (2 GK, 5 DEF, 5 MID, 3 FWD, max 3 per club), starting XI (1 GK, 3–5 DEF, 2–5 MID, 1–3 FWD), captain, vice-captain, ordered bench, buys and sells.
 - **Objective:** XI xP + captain xP + small weights for vice (0.05) and bench (0.15/0.05/0.01 outfield, 0.02 GK, for autosub value). Future weeks are discounted by 0.9 per week; each hit costs 4; each unused free transfer at the end is worth 1.5 points. Ties lean toward fewer moves.
 - **Money:** selling price is the purchase price plus half the rise, rounded down to £0.1m (`purchase + ⌊(now − purchase)/2⌋`). Purchase prices come from the manager's public transfer history. Prices are assumed fixed over the horizon.
-- **Free transfers:** `F_next = min(5, max(0, F − transfers) + 1)`. Wildcard and Free Hit weeks don't use any. The starting count is estimated from public history; FPL's occasional extra grants aren't visible, so it can be overridden.
+- **Free transfers:** `F_next = min(5, max(0, F − transfers) + 1)`. In a Wildcard or Free Hit week that week's new transfer is used by the chip and the banked ones carry over, so `F_next = F`. The starting count is estimated from public history; FPL's occasional extra grants aren't visible, so it can be overridden.
+- **Bench Boost weeks** (`chip_advice` asks for this when planning a Wildcard before a Bench Boost): bench players count in full.
 - **Candidates:** the best 30 per position by xP, plus the best value and cheapest playing options (so a legal budget squad always exists), plus the current squad and any `keep` players.
 - The result is compared with making no transfers, so "roll the transfer" is a visible option.
+- For the first gameweek each move comes with the evidence below and the top 3 captain options.
+
+## Transfer advice (`transfer_advice`)
+
+One-for-one swaps you can explain, built on the same projections ([`advice.py`](../src/pl_agent/advice.py)):
+
+- **Gain** of a swap = the team's projected score with it minus without it, summed over the horizon: best XI + captain each week, plus the bench weights above. Ranking discounts later weeks by 0.9.
+- **Moves are picked one at a time**, each given the ones before. A free transfer must gain at least 1.5 (the value of keeping it); with 5 banked, the first one only needs 0.5, since an unused transfer is lost. A −4 hit must gain 6. At most one hit is suggested.
+- **Evidence for each player:** fixtures with FPL's difficulty (FDR), team xG and clean-sheet odds; last 5 club games (points, minutes, starts, goals, assists, xGI, bonus, clean sheets, defensive-contribution hits); season totals; penalty and set-piece duty; price change and tonight's predicted move; ownership.
+- **For and against** come from that evidence: projection, fixture difficulty, form, attacking threat, starts, defensive contributions, clean sheets, penalties, price. Risks are flagged: injury and news, start chance under 75%, blanks, one yellow card away from a ban, and an average FDR of 3.8 or worse.
+- **Squad review:** every player with his projection, fixtures, last-5 points, flags and best single swap, weakest first.
+- Chips that expire inside the horizon are flagged, because a Wildcard replaces these moves.
 
 ## Captaincy (`captain_picks`)
 
@@ -97,11 +110,13 @@ For each gameweek in the horizon, with the user's current squad:
 - **Free Hit** gain = best one-week squad within your selling value minus your best XI. Worth it at about 12+, typically in a blank gameweek.
 - **Wildcard** gain = optimised plan with a wildcard now minus the normal transfer plan over the horizon. Worth it at about 15+.
 
-Chip windows (two halves of the season) and chips already used come from the public history. A chip that would expire inside the horizon is flagged to use rather than waste. The benchmarks are community rules of thumb, and the output says so.
+Chip windows (two halves of the season) and chips already used come from the public history. The benchmarks are community rules of thumb, and the output says so.
+
+**Chips that expire inside the horizon** (for example all four first-half chips before the GW19 deadline) get one schedule instead of separate advice: at most one chip per gameweek, chosen to maximise the total projected gain, with a Wildcard only considered for the next gameweek. Chips played after a Wildcard are scored with the Wildcard squad, and when a Bench Boost follows, a second Wildcard squad is built with the bench counting in full. A chip that can't fit is reported as lost rather than silently dropped.
 
 ## Known limits
 
 - Prices are held fixed in multi-week plans.
 - No lineup leaks or press-conference news beyond what FPL's `news` field says.
-- Set-piece duties are shown (`player_profile`) but only enter the model through the player's past xG/xA.
+- Set-piece duties are shown (`player_profile`, `transfer_advice`) but only enter the model through the player's past xG/xA.
 - Projections are estimates. The tools say so, and so should the agent.

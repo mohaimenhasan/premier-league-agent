@@ -29,14 +29,16 @@ answer (+ which tools ran, unsupported numbers, reviewer)
 | `tools/` | The tool registry plus FPL, match, stats and rules tools. Each tool returns small, pre-digested JSON with `as_of` and `source` |
 | `projections.py` | Expected-points model ([MODEL.md](MODEL.md)) |
 | `optimizer.py` | MILP for transfers, captain, bench; best XI; selling prices; free-transfer history |
+| `advice.py` | Evidence for transfer and chip advice: fixtures, last-5 form, set pieces, prices, risks, one-for-one swaps and the one-chip-per-gameweek schedule |
 | `providers.py` | OpenAI-compatible chat (streaming tool-call deltas) and native Ollama (`num_ctx`, thinking off). Picks up tool calls that small models write as text |
 | `router.py`, `prompts.py` | Keep the prompt small: about 600–1,750 tokens including tool schemas |
-| `agent.py` | The loop, tool-output trimming, repeat-call cache, number verifier, reviewer pass |
+| `agent.py` | The loop, tool-output trimming, repeat-call cache, number verifier, reviewer pass, and direct reports (`/table`, `/history`, `/transfers`, `/chips`) rendered without the model |
 | `mcp_server.py` | MCP over stdio (JSON-RPC), dependency-free |
 | `account.py` | Your FPL account without a login: the saved team id plus an optional my-team import (exact selling prices, free transfers, chips), stored locally and dropped after the next deadline |
 | `checker.py` | Data-accuracy checks, snapshots, diffs, markdown report |
 | `backtest.py` | Point-in-time model rebuild and scoring |
 | `cli.py` | `chat`, `ask`, `login`, `logout`, `tool`, `tools`, `mcp`, `check`, `backtest`, `connect`, `doctor`, `config` |
+| `render.py` | Streams Markdown answers to the terminal as formatted blocks instead of raw `**` and `|` |
 | `npm/` | The npm launcher (`npx premier-league-agent`): runs the Python CLI through uv, downloading uv first if needed |
 
 ## Design choices
@@ -50,5 +52,7 @@ answer (+ which tools ran, unsupported numbers, reviewer)
 **No vector database.** The data is structured and live, so structured tools beat retrieval. Fuzzy name matching (rapidfuzz) covers names, and a small BM25 index covers the rules notes. Embeddings would add install weight and a model download for no accuracy gain.
 
 **Tool output written for the model.** Fields are named for what they mean: team-perspective fixtures (`opponent`, `venue: away`) rather than `home`/`away` columns. An early test showed a 4B model misreading home/away columns; after the change it was correct.
+
+**Tool output sized for the model.** Results are trimmed (longest lists first) to 4,000 characters for small local models and 16,000 for hosted ones, including Ollama `:cloud` models, so transfer advice keeps its evidence. Set `max_tool_chars` to override.
 
 **Fail loudly.** Unknown players and teams return errors with suggestions instead of a best guess. Unsorted stat leaderboards are rejected. Missing fields fail the daily check.

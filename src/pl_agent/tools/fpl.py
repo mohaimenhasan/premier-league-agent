@@ -6,6 +6,7 @@ import math
 from datetime import datetime, timezone
 
 from pl_agent import account
+from pl_agent import advice as adv
 from pl_agent import optimizer as opt
 from pl_agent import projections as pj
 from pl_agent.sources import POSITIONS, STATUS
@@ -92,6 +93,15 @@ def _row(ctx: Ctx, p: dict, model: pj.Model | None = None) -> dict:
 
 def _model(ctx: Ctx, horizon: int = 5) -> pj.Model:
     return pj.get_model(ctx.data, max(1, min(horizon, 8)))
+
+
+def _label(players: dict, teams: dict, pid: int) -> str:
+    p = players[pid]
+    return f"{p['web_name']} ({teams[p['team']]['short_name']}, {_pos(p)})"
+
+
+def _span(events: list[int]) -> str:
+    return f"GW{events[0]}-{events[-1]}" if len(events) > 1 else f"GW{events[0]}"
 
 
 # ---------------------------------------------------------------------------
@@ -752,7 +762,8 @@ def _season_average(rows: list[dict]) -> float | None:
 )
 def fpl_history(ctx: Ctx, team_id: int, last: int = 8, completed_only: bool = False) -> dict:
     history = ctx.data.fpl.entry_history(team_id).data
-    finished = {e["id"] for e in ctx.data.events() if e.get("finished")}
+    events = {e["id"]: e for e in ctx.data.events()}
+    finished = {ev for ev, e in events.items() if e.get("finished")}
     rows = sorted(history["current"], key=lambda r: r["event"])
     if completed_only:
         rows = [r for r in rows if r["event"] in finished]
@@ -763,36 +774,127 @@ def fpl_history(ctx: Ctx, team_id: int, last: int = 8, completed_only: bool = Fa
     previous = rows[-len(selected) - 1] if len(rows) > len(selected) else None
     start = previous.get("overall_rank") if previous else None
     end = selected[-1].get("overall_rank")
+    chips = {c["event"]: CHIP_NAMES.get(c["name"], c["name"]) for c in history.get("chips", [])}
     weeks = []
     for row in selected:
+        ev = row["event"]
         hits = row.get("event_transfers_cost") or 0
-        weeks.append(
-            {
-                "gw": row["event"],
-                "points": row["points"],
-                "hits": hits,
-                "net": row["points"] - hits,
-                "overall_rank": row.get("overall_rank"),
-            }
-        )
+        week = {
+            "gw": ev,
+            "points": row["points"],
+            "hits": hits,
+            "net": row["points"] - hits,
+            "average": events.get(ev, {}).get("average_entry_score"),
+            "highest": events.get(ev, {}).get("highest_score"),
+            "gw_rank": row.get("rank"),
+            "overall_rank": row.get("overall_rank"),
+            "bench_points": row.get("points_on_bench"),
+            "transfers": row.get("event_transfers"),
+        }
+        if ev in chips:
+            week["chip"] = chips[ev]
+        weeks.append(week)
     total = sum(w["net"] for w in weeks)
     best = max(w["net"] for w in weeks)
+    worst = min(w["net"] for w in weeks)
     provisional = [w["gw"] for w in weeks if w["gw"] not in finished]
-    return {
+    compared = [w for w in weeks if w["average"] is not None and w["gw"] in finished]
+    out = {
         "team_id": team_id,
         "gameweeks": len(weeks),
         "net_points": total,
         "average_net_points": round(total / len(weeks), 2),
         "season_average": _season_average(rows),
         "best_gameweeks": [w["gw"] for w in weeks if w["net"] == best],
+        "worst_gameweeks": [w["gw"] for w in weeks if w["net"] == worst],
         "rank_before_period": start,
         "overall_rank": end,
         "places_gained": start - end if start and end else None,
+        "transfer_hits": sum(w["hits"] for w in weeks),
+        "bench_points": sum(w["bench_points"] or 0 for w in weeks),
         "provisional_gameweeks": provisional,
         "rank_source": "FPL gameweek history"
         + (" (may update separately from the live profile)" if provisional else ""),
         "weekly": weeks,
     }
+    if compared:
+        out["vs_fpl_average"] = {
+            "weeks_above": sum(1 for w in compared if w["points"] > w["average"]),
+            "weeks_compared": len(compared),
+            "points_difference": sum(w["points"] - w["average"] for w in compared),
+        }
+    try:
+        stats = _model(ctx).history
+    except Exception:  # offline or partial data: the scorecard still works without player detail
+        stats = {}
+    if stats:
+        _add_captains(ctx, team_id, weeks, stats, finished)
+        if any("captain" in w for w in weeks):
+            out["captain_points"] = sum(w.get("captain_points", 0) for w in weeks)
+        if moves := _transfer_returns(ctx, team_id, [w["gw"] for w in weeks], stats, chips):
+            out["transfers"] = moves
+            out["transfers_note"] = (
+                "points_since = points each player scored from that gameweek to the latest one, whether or not "
+                "he was kept; gain = in minus out."
+            )
+    return out
+
+
+def _points(stats: dict, ev: int, pid: int) -> int:
+    return int(stats.get(ev, {}).get(pid, {}).get("total_points", 0))
+
+
+def _add_captains(ctx: Ctx, team_id: int, weeks: list[dict], stats: dict, finished: set[int]) -> None:
+    """Captain per week and the points the armband earned (the vice takes over if the captain didn't play)."""
+    players = ctx.data.players()
+    for w in weeks:
+        ev = w["gw"]
+        try:
+            picks = ctx.data.fpl.entry_picks(team_id, ev).data["picks"]
+        except Exception:
+            continue
+        cap = next((pk for pk in picks if pk.get("is_captain")), None)
+        vice = next((pk for pk in picks if pk.get("is_vice_captain")), None)
+        if not cap:
+            continue
+        mult = max(2, cap.get("multiplier") or 2)
+        chosen = cap
+        minutes = stats.get(ev, {})
+        if ev in finished and vice and not minutes.get(cap["element"], {}).get("minutes", 0):
+            if minutes.get(vice["element"], {}).get("minutes", 0):
+                chosen = vice
+        name = players.get(chosen["element"], {}).get("web_name", str(chosen["element"]))
+        w["captain"] = name + (" (vice)" if chosen is vice else "") + (" TC" if mult == 3 else "")
+        w["captain_points"] = _points(stats, ev, chosen["element"]) * mult
+
+
+def _transfer_returns(ctx: Ctx, team_id: int, gws: list[int], stats: dict, chips: dict) -> list[dict]:
+    try:
+        transfers = ctx.data.fpl.entry_transfers(team_id).data
+    except Exception:
+        return []
+    players = ctx.data.players()
+    last = max(stats) if stats else max(gws)
+    name = lambda pid: players.get(pid, {}).get("web_name", str(pid))  # noqa: E731
+    out = []
+    for t in sorted(transfers, key=lambda t: (t["event"], t.get("time", ""))):
+        ev = t["event"]
+        if ev not in gws:
+            continue
+        since = range(ev, last + 1)
+        pin = sum(_points(stats, g, t["element_in"]) for g in since)
+        pout = sum(_points(stats, g, t["element_out"]) for g in since)
+        row = {
+            "gw": ev,
+            "out": name(t["element_out"]),
+            "in": name(t["element_in"]),
+            "points_since": {"out": pout, "in": pin},
+            "gain": pin - pout,
+        }
+        if chips.get(ev) in ("Wildcard", "Free Hit"):
+            row["chip"] = chips[ev]
+        out.append(row)
+    return out
 
 
 @tool(
@@ -951,6 +1053,115 @@ def _names(ctx: Ctx, s: str | None) -> set[int]:
     return {resolve_player(ctx.data, n.strip())["id"] for n in str(s).split(",") if n.strip()}
 
 
+def _pairs(players: dict, sells: list[int], buys: list[int]) -> list[tuple[int, int]]:
+    """Match each sale with a purchase in the same position (squads keep 2/5/5/3)."""
+    left = list(buys)
+    pairs = []
+    for s in sorted(sells, key=lambda p: players[p]["element_type"]):
+        b = next((b for b in left if players[b]["element_type"] == players[s]["element_type"]), None)
+        if b is not None:
+            left.remove(b)
+            pairs.append((s, b))
+    return pairs
+
+
+def _move_evidence(players: dict, teams: dict, model: pj.Model, out: int, inn: int) -> dict:
+    out_card = adv.evidence(players[out], model, teams)
+    in_card = adv.evidence(players[inn], model, teams)
+    return {
+        "move": f"{out_card['name']} -> {in_card['name']}",
+        **adv.compare(out_card, in_card, players[out]["element_type"]),
+        "out": out_card,
+        "in": in_card,
+    }
+
+
+def _swap_evidence(
+    players: dict, teams: dict, model: pj.Model, xp: dict, squad: list[int], out: int, inn: int
+):
+    """Move evidence, plus a warning when the new player wouldn't make the starting XI."""
+    card = _move_evidence(players, teams, model, out, inn)
+    ev = model.events[0]
+    if adv.benched(players, xp, squad, out, inn, ev):
+        card["against"].append(f"He'd be on your bench in GW{ev}, so the gain is mostly bench cover")
+    return card
+
+
+def _captain_options(players: dict, teams: dict, xp: dict, g: opt.GwPlan) -> dict:
+    ranked = sorted(g.xi, key=lambda p: -xp.get(p, {}).get(g.event, 0.0))[:3]
+    options = [
+        f"{_label(players, teams, p)} {xp[p].get(g.event, 0.0):.1f} xP, {players[p]['selected_by_percent']}% owned"
+        for p in ranked
+    ]
+    out = {"gameweek": g.event, "options": options}
+    if len(ranked) > 1:
+        gap = xp[ranked[0]].get(g.event, 0.0) - xp[ranked[1]].get(g.event, 0.0)
+        if gap < 0.5:
+            out["note"] = (
+                f"Close call ({gap:.1f} xP apart): the more-owned player is the safer captain for rank, "
+                "the less-owned one gains more if he outscores."
+            )
+    return out
+
+
+def _chip_warning(ctx: Ctx, windows: dict[str, tuple[int, int]], events: list[int]) -> str | None:
+    """Chips that expire inside the horizon: they are lost if not played by the window's last deadline."""
+    by_last: dict[int, list[str]] = {}
+    for chip, (_, last) in windows.items():
+        if events and last <= events[-1]:
+            by_last.setdefault(last, []).append(CHIP_NAMES.get(chip, chip))
+    if not by_last:
+        return None
+    deadlines = {e["id"]: e.get("deadline_time") for e in ctx.data.events()}
+    parts = []
+    for last, names in sorted(by_last.items()):
+        weeks = last - events[0] + 1
+        parts.append(
+            f"{', '.join(names)} must be played by the GW{last} deadline ({_fmt_dt(deadlines.get(last))}) or "
+            f"{'it is' if len(names) == 1 else 'they are'} lost. That leaves {weeks} gameweek"
+            f"{'' if weeks == 1 else 's'}, and only one chip can be played per gameweek"
+        )
+    tail = "Check the chip plan first (chip_advice; /chips in chat)"
+    if "wildcard" in windows:
+        tail += ": a Wildcard would replace these transfers"
+    return ". ".join(parts) + f". {tail}."
+
+
+def _squad_review(
+    players: dict, teams: dict, model: pj.Model, squad: list[int], selling: dict, xp: dict, best: dict
+) -> list[dict]:
+    """Every squad player with his projection, fixtures, form, flags and best available swap, weakest first."""
+    pos = {p: players[p]["element_type"] for p in squad}
+    ev = model.events[0]
+    xi, _, captain, _ = opt.best_xi(squad, pos, {p: xp.get(p, {}).get(ev, 0.0) for p in squad})
+    rows = []
+    for pid in squad:
+        p = players[pid]
+        x = model.xp.get(pid, {})
+        fixtures = x.get("fixtures", [])
+        avg = round(sum(f["fdr"] for f in fixtures) / len(fixtures), 1) if fixtures else None
+        row = {
+            "player": _label(players, teams, pid),
+            "price": _price(p),
+            "sell_price": selling.get(pid, p["now_cost"]) / 10,
+            "best_xi_next_gw": "captain" if pid == captain else "starts" if pid in xi else "bench",
+            "xp": x.get("total"),
+            "fixtures": ", ".join(f"{adv._opponent(f, teams)} {f['fdr']}" for f in fixtures),
+            "last_5_points": adv.recent(p, model).get("total"),
+            "form": float(p["form"]),
+        }
+        if flags := adv.risks(p, model, x, avg):
+            row["flags"] = flags
+        swap = best.get(pid)
+        if swap and swap["gain"] > 0:
+            row["best_swap"] = (
+                f"{players[swap['in']]['web_name']} £{_price(players[swap['in']]):.1f}m {swap['gain']:+.1f} pts"
+            )
+        rows.append((swap["score"] if swap else 0.0, row))
+    rows.sort(key=lambda r: -r[0])
+    return [r for _, r in rows]
+
+
 @tool(
     "plan_transfers",
     "Optimise an FPL team's transfers, starting XI, bench and captain over the next few "
@@ -1023,31 +1234,32 @@ def plan_transfers(
     plan = opt.optimise(players, xp, squad, selling, o)
     if not plan.gameweeks:
         raise ToolError(f"solver could not find a plan ({plan.status})")
-    nm = lambda pid: (
-        f"{players[pid]['web_name']} ({teams[players[pid]['team']]['short_name']}, {_pos(players[pid])})"
-    )  # noqa: E731
+    nm = lambda pid: _label(players, teams, pid)  # noqa: E731
     out_gws = []
-    for g in plan.gameweeks:
-        out_gws.append(
-            {
-                "gameweek": g.event,
-                "transfers_out": [
-                    f"{nm(p)} sell £{selling.get(p, players[p]['now_cost']) / 10:.1f}m" for p in g.sell
-                ],
-                "transfers_in": [
-                    f"{nm(p)} £{_price(players[p]):.1f}m, xp {xp[p].get(g.event, 0):.1f}" for p in g.buy
-                ],
-                "free_transfers_available": g.free_transfers_before,
-                "hits": g.hits,
-                "point_cost": -4 * g.hits,
-                "captain": nm(g.captain),
-                "vice": nm(g.vice),
-                "starting_xi": [nm(p) for p in g.xi],
-                "bench_in_order": [nm(p) for p in g.bench],
-                "projected_points": g.xp_xi,
-                "bank_after": g.bank_after / 10,
-            }
-        )
+    for i, g in enumerate(plan.gameweeks):
+        week = {
+            "gameweek": g.event,
+            "transfers_out": [
+                f"{nm(p)} sell £{selling.get(p, players[p]['now_cost']) / 10:.1f}m" for p in g.sell
+            ],
+            "transfers_in": [
+                f"{nm(p)} £{_price(players[p]):.1f}m, xp {xp[p].get(g.event, 0):.1f}" for p in g.buy
+            ],
+            "free_transfers_available": g.free_transfers_before,
+            "hits": g.hits,
+            "point_cost": -4 * g.hits,
+            "captain": nm(g.captain),
+            "vice": nm(g.vice),
+            "starting_xi": [nm(p) for p in g.xi],
+            "bench_in_order": [nm(p) for p in g.bench],
+            "projected_points": g.xp_xi,
+            "bank_after": g.bank_after / 10,
+        }
+        if i == 0:
+            if pairs := _pairs(players, g.sell, g.buy):
+                week["why"] = [_move_evidence(players, teams, model, out, inn) for out, inn in pairs]
+            week["captain_options"] = _captain_options(players, teams, xp, g)
+        out_gws.append(week)
     result = {
         "gameweeks": out_gws,
         "solver_status": plan.status,
@@ -1073,6 +1285,150 @@ def plan_transfers(
                 "plan_projection_after_hits": round(new, 2),
                 "gain": round(new - base, 2),
             }
+    return result
+
+
+@tool(
+    "transfer_advice",
+    "Who an FPL manager should sell and buy, and why. For every squad player: projected points, next "
+    "fixtures with difficulty, form, flags (injury, rotation, suspension, blanks) and the best swap. Suggested "
+    "moves for this gameweek ranked by how much they raise the team's projected score, each with evidence for "
+    "both players (fixtures, last 5 gameweeks: points, minutes, goals, assists, xGI, clean sheets, defensive "
+    "contributions; season stats; set pieces; price) and reasons for and against. Uses free transfers; a -4 "
+    "only if it clearly pays. sell = player(s) to replace; position/max_price narrow the purchases.",
+    "fpl",
+    {
+        "team_id": {"type": "integer"},
+        "sell": {"type": "string", "description": "Comma-separated players to replace (optional)"},
+        "position": {"type": "string", "enum": ["GKP", "DEF", "MID", "FWD"]},
+        "max_price": {"type": "number", "description": "Most to pay for an incoming player, £m"},
+        "horizon": {"type": "integer", "description": "Gameweeks to look ahead (1-8, default 5)"},
+        "free_transfers": {
+            "type": "integer",
+            "description": "Only if the user states it; otherwise omit (estimated)",
+        },
+        "bank": {"type": "number", "description": "Only if the user states it, £m; otherwise omit"},
+    },
+    ["team_id"],
+    sources=[SRC],
+    user_only=["free_transfers", "bank"],
+    zero_ok=["bank"],
+)
+def transfer_advice(
+    ctx: Ctx,
+    team_id: int,
+    sell: str | None = None,
+    position: str | None = None,
+    max_price: float | None = None,
+    horizon: int = 5,
+    free_transfers: int | None = None,
+    bank: float | None = None,
+) -> dict:
+    d = ctx.data
+    model = _model(ctx, horizon)
+    if not model.events:
+        raise ToolError("no upcoming gameweeks to plan")
+    events = model.events
+    span = _span(events)
+    players, teams = d.players(), d.teams()
+    st = _team_state(ctx, team_id)
+    squad, selling = list(st["squad"]), dict(st["selling"])
+    bank_t = st["bank"] if bank is None else round(bank * 10)
+    ft = st["ft"] if free_transfers is None else max(1, min(adv.MAX_FREE_TRANSFERS, free_transfers))
+    if st["unlimited_transfers"]:
+        ft = 15
+    sells = _names(ctx, sell) or None
+    if sells and (missing := [players[p]["web_name"] for p in sells if p not in squad]):
+        raise ToolError(
+            f"{', '.join(missing)} isn't in this squad: " + ", ".join(players[p]["web_name"] for p in squad)
+        )
+    et = None
+    if position:
+        et = POS_FILTER.get(position.lower())
+        if not et:
+            raise ToolError("position must be GKP, DEF, MID or FWD")
+    cap = round(max_price * 10) if max_price else None
+    xp = {pid: x["by_event"] for pid, x in model.xp.items()}
+
+    plan = adv.suggest_moves(players, xp, squad, selling, bank_t, events, ft, sells, et, cap)
+    moves = []
+    current = list(squad)
+    for m in plan:
+        moves.append(
+            {
+                **_swap_evidence(players, teams, model, xp, current, m["out"], m["in"]),
+                "transfer": "-4 hit" if m["hit"] else "free transfer",
+                "team_gain": {span: m["gain"], "next_gw": m["gain_next"]},
+                "bank_after": m["bank_after"] / 10,
+                "alternatives": [
+                    f"{_label(players, teams, a['in'])} £{_price(players[a['in']]):.1f}m: {a['gain']:+.1f} pts"
+                    for a in m["alternatives"]
+                ]
+                if not sells
+                else [],
+            }
+        )
+        current = [m["in"] if p == m["out"] else p for p in current]
+    best: dict[int, dict] = {}
+    for m in adv.single_moves(players, xp, squad, selling, bank_t, events):
+        best.setdefault(m["out"], m)
+    result = {
+        "team_id": team_id,
+        "gameweeks": span,
+        "free_transfers": "unlimited" if st["unlimited_transfers"] else ft,
+        "bank": bank_t / 10,
+        "suggested_moves": moves,
+    }
+    if not moves:
+        result["suggestion"] = (
+            "No swap clears the bar this week: rolling the free transfer is worth more."
+            if ft < adv.MAX_FREE_TRANSFERS
+            else "No swap adds points this week."
+        )
+    if sells:
+        suggested = {(m["out"], m["in"]) for m in plan}
+        per_player = 5 if len(sells) == 1 else 3
+        ranked = adv.single_moves(players, xp, squad, selling, bank_t, events, sells, et, cap)
+        options = [m for m in ranked if (m["out"], m["in"]) not in suggested]
+        order = sorted(sells, key=lambda p: players[p]["web_name"])
+        options = [m for p in order for m in [o for o in options if o["out"] == p][:per_player]]
+        notes = []
+        for p in [p for p in order if p not in {m["out"] for m in plan}]:
+            top = next((m for m in ranked if m["out"] == p), None)
+            best_in = ""
+            if top:
+                best_in = f" (best: {players[top['in']]['web_name']}, {top['gain']:+.1f} pts"
+                if adv.benched(players, xp, squad, p, top["in"], events[0]):
+                    best_in += ", and he'd be on your bench"
+                best_in += ")"
+            notes.append(f"{players[p]['web_name']}: no replacement clears the bar{best_in}")
+        if notes:
+            result["suggestion"] = " ".join(filter(None, [result.get("suggestion"), "; ".join(notes) + "."]))
+        result["selling"] = [adv.evidence(players[p], model, teams) for p in order]
+        result["replacement_options"] = [
+            {
+                **{
+                    k: v
+                    for k, v in _swap_evidence(players, teams, model, xp, squad, m["out"], m["in"]).items()
+                    if k != "out"
+                },
+                "team_gain": {span: m["gain"], "next_gw": m["gain_next"]},
+            }
+            for m in options
+        ]
+    result["squad"] = _squad_review(players, teams, model, squad, selling, xp, best)
+    if warning := _chip_warning(ctx, st["chips"], events):
+        result["chips"] = warning
+    result["method"] = (
+        f"team_gain = change in the team's projected score (best XI + captain each week, {span}, plus a little "
+        "for bench cover). Moves are "
+        f"picked one at a time, each given the ones before. A free transfer needs at least {adv.FT_VALUE} pts "
+        f"(any gain when you have {adv.MAX_FREE_TRANSFERS}, since an unused one is lost); a -4 needs "
+        f"{adv.HIT_COST + adv.HIT_MARGIN:.0f}. Later weeks count 10% less when ranking. FDR is FPL's official "
+        "1-5 difficulty."
+    )
+    result["team_data"] = st["source"]
+    result["note"] = XP_NOTE
     return result
 
 
@@ -1152,6 +1508,7 @@ def chip_advice(ctx: Ctx, team_id: int | None = None, horizon: int = 6) -> dict:
     squad, selling, bank = st["squad"], st["selling"], st["bank"]
     budget = bank + sum(selling.values())
     gains: dict[str, dict[int, float]] = {c: {} for c in CHIP_NAMES}
+    fh_best: dict[int, float] = {}
     for w in weeks:
         ev = w["gameweek"]
         pts = {pid: xp.get(pid, {}).get(ev, 0.0) for pid in squad}
@@ -1181,7 +1538,24 @@ def chip_advice(ctx: Ctx, team_id: int | None = None, horizon: int = 6) -> dict:
                 ),
             )
             if fh.gameweeks:
+                fh_best[ev] = fh.gameweeks[0].xp_xi
                 w["free_hit_gain"] = gains["freehit"][ev] = round(fh.gameweeks[0].xp_xi - total, 2)
+
+    def score(plan: opt.Plan) -> float:
+        return sum(g.xp_xi - 4 * g.hits for g in plan.gameweeks)
+
+    def on_plan(plan: opt.Plan) -> dict[str, dict[int, float]]:
+        """Chip gains in the weeks after a Wildcard, using the wildcard squad."""
+        out: dict[str, dict[int, float]] = {"bboost": {}, "3xc": {}, "freehit": {}}
+        for g in plan.gameweeks[1:]:
+            out["bboost"][g.event] = round(sum(xp.get(p, {}).get(g.event, 0.0) for p in g.bench), 2)
+            out["3xc"][g.event] = round(xp.get(g.captain, {}).get(g.event, 0.0), 2)
+            if g.event in fh_best:
+                out["freehit"][g.event] = round(fh_best[g.event] - g.xp_xi, 2)
+        return out
+
+    first = model.events[0]
+    wildcards: list[tuple[str, opt.Plan, float]] = []
     if "wildcard" in windows:
         base = opt.optimise(
             players,
@@ -1200,26 +1574,104 @@ def chip_advice(ctx: Ctx, team_id: int | None = None, horizon: int = 6) -> dict:
             xp,
             squad,
             selling,
-            opt.Options(horizon_events=model.events, bank=bank, wildcard_now=True, time_limit=30),
+            opt.Options(
+                horizon_events=model.events,
+                free_transfers=st["ft"],
+                bank=bank,
+                wildcard_now=True,
+                time_limit=30,
+            ),
         )
         if base.gameweeks and wc.gameweeks:
+            gains["wildcard"][first] = round(score(wc) - score(base), 2)
+            wildcards.append(("Wildcard", wc, gains["wildcard"][first]))
+            bb_first, bb_last = windows.get("bboost", (0, 0))
+            expiring_pair = {"wildcard", "bboost"} <= set(windows) and bb_last <= model.events[-1]
+            if expiring_pair and len(model.events) > 1 and bb_first <= model.events[1] <= bb_last:
+                # build the wildcard squad with a Bench Boost the week after in mind
+                wc_bb = opt.optimise(
+                    players,
+                    xp,
+                    squad,
+                    selling,
+                    opt.Options(
+                        horizon_events=model.events,
+                        free_transfers=st["ft"],
+                        bank=bank,
+                        wildcard_now=True,
+                        bench_boost={model.events[1]},
+                        time_limit=30,
+                    ),
+                )
+                if wc_bb.gameweeks:
+                    wildcards.append(
+                        ("Wildcard built for a Bench Boost", wc_bb, round(score(wc_bb) - score(base), 2))
+                    )
 
-            def score(plan: opt.Plan) -> float:
-                return sum(g.xp_xi - 4 * g.hits for g in plan.gameweeks)
+    def window(chip: str, by_week: dict[int, float]) -> dict[int, float]:
+        lo, hi = windows[chip]
+        return {ev: g for ev, g in by_week.items() if lo <= ev <= hi}
 
-            gains["wildcard"][model.events[0]] = round(score(wc) - score(base), 2)
+    expiring = {c for c, (_, last) in windows.items() if last <= model.events[-1]}
+    others = {c: window(c, gains[c]) for c in windows if c != "wildcard"}
+    best_plan, best_total = adv.schedule_chips(others, expiring, CHIP_BENCHMARK)
+    best_squad: opt.Plan | None = None
+    best_label = ""
+    if "wildcard" in windows and windows["wildcard"][0] <= first:
+        for label, plan, wc_gain in wildcards:
+            if "wildcard" not in expiring and wc_gain < CHIP_BENCHMARK["wildcard"]:
+                continue
+            after = {c: window(c, g) for c, g in on_plan(plan).items() if c in windows}
+            sched, total = adv.schedule_chips(
+                {"wildcard": {first: wc_gain}, **after}, expiring, CHIP_BENCHMARK, fixed={"wildcard": first}
+            )
+            if total > best_total:
+                best_plan, best_total, best_squad, best_label = sched, total, plan, label
 
+    def chip_gain(chip: str, ev: int) -> float:
+        if best_squad is not None and chip != "wildcard":
+            return on_plan(best_squad)[chip][ev]
+        return gains[chip][ev]
+
+    def captain_for(ev: int) -> str:
+        if best_squad is not None:
+            xi = next(g for g in best_squad.gameweeks if g.event == ev).xi
+        else:
+            xi = opt.best_xi(squad, pos, {p: xp.get(p, {}).get(ev, 0.0) for p in squad})[0]
+        top = sorted(xi, key=lambda p: -xp.get(p, {}).get(ev, 0.0))[:2]
+        text = nm(top[0])
+        if len(top) > 1 and xp[top[0]].get(ev, 0.0) - xp[top[1]].get(ev, 0.0) < 0.5:
+            text += f", with {nm(top[1])} close behind ({xp[top[1]].get(ev, 0.0):.1f} xP)"
+        return text
+
+    plan_rows = []
+    for chip, ev in sorted(best_plan.items(), key=lambda kv: kv[1]):
+        label = best_label if chip == "wildcard" and best_label else CHIP_NAMES.get(chip, chip)
+        if chip == "3xc":
+            label += f" on {captain_for(ev)}"
+        plan_rows.append(f"GW{ev} {label} (+{chip_gain(chip, ev):.1f})")
     advice = []
-    for chip, (first, last) in windows.items():
-        in_window = {ev: g for ev, g in gains[chip].items() if first <= ev <= last}
+    if plan_rows:
+        advice.append(
+            f"Chip plan (one chip per gameweek): {', '.join(plan_rows)}; about +{best_total:.1f} pts in total."
+        )
+    lost = sorted(CHIP_NAMES.get(c, c) for c in expiring if c not in best_plan)
+    if lost:
+        advice.append(
+            f"{', '.join(lost)} won't fit before {'it expires' if len(lost) == 1 else 'they expire'}: only one chip "
+            "can be played per gameweek and the plan above gains more."
+        )
+    for chip, (first_ev, last) in windows.items():
+        in_window = window(chip, gains[chip])
         label = CHIP_NAMES.get(chip, chip)
+        if chip in expiring:
+            continue
         if not in_window:
             advice.append(
-                f"{label}: available GW{first}-{last}; no gameweek in that window is inside the projection horizon yet."
+                f"{label}: available GW{first_ev}-{last}; no gameweek in that window is inside the projection horizon yet."
             )
             continue
         ev, g = max(in_window.items(), key=lambda kv: kv[1])
-        expires_soon = last <= model.events[-1]
         if chip == "wildcard":
             verdict = "worth playing now" if g >= CHIP_BENCHMARK[chip] else "hold"
             advice.append(
@@ -1229,15 +1681,30 @@ def chip_advice(ctx: Ctx, team_id: int | None = None, horizon: int = 6) -> dict:
             continue
         if g >= CHIP_BENCHMARK[chip]:
             verdict = f"best in GW{ev} (+{g:.1f} pts), a good week"
-        elif expires_soon:
-            verdict = f"best in GW{ev} (+{g:.1f} pts); below the usual ~{CHIP_BENCHMARK[chip]:.0f} but the chip expires after GW{last}, so use it"
         else:
             verdict = f"best so far GW{ev} (+{g:.1f} pts), below the usual ~{CHIP_BENCHMARK[chip]:.0f}: consider holding for a double/blank gameweek"
         advice.append(f"{label}: {verdict}.")
-    return {
-        "chips_available": {CHIP_NAMES.get(c, c): f"GW{a}-{b}" for c, (a, b) in windows.items()},
+    deadlines = {e["id"]: e.get("deadline_time") for e in d.events()}
+    expiry = {
+        CHIP_NAMES.get(c, c): f"GW{a}-{b}, must be played by the GW{b} deadline ({_fmt_dt(deadlines.get(b))})"
+        for c, (a, b) in windows.items()
+    }
+    result = {
+        "chips_available": expiry,
         "team_data": st["source"],
         "advice": advice,
+    }
+    if best_squad is not None:
+        g0 = best_squad.gameweeks[0]
+        result["wildcard_squad"] = {
+            "transfers_out": [nm(p) for p in g0.sell],
+            "transfers_in": [f"{nm(p)} £{_price(players[p]):.1f}m" for p in g0.buy],
+            "starting_xi": [nm(p) for p in g0.xi],
+            "bench": [nm(p) for p in g0.bench],
+            "bank_after": g0.bank_after / 10,
+        }
+    return {
+        **result,
         "gameweeks": weeks,
         "note": "Gains are projected points vs not using the chip that week, with the current squad (Free Hit: best "
         "squad within your selling value). Planned transfers would change them. Projections, not certainties.",

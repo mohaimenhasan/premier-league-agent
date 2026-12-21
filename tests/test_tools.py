@@ -79,6 +79,40 @@ def test_fpl_history_uses_net_scores_and_pre_period_rank(data):
     assert "No gameweek history" in run_tool(ctx, "fpl_history", {})["error"]
 
 
+def test_fpl_history_credits_the_vice_captain_and_scores_each_transfer(data, monkeypatch):
+    from pl_agent.tools import fpl
+
+    rows = [
+        {"event": 14, "points": 60, "total_points": 60, "overall_rank": 100},
+        {"event": 15, "points": 50, "total_points": 110, "overall_rank": 90},
+    ]
+    picks = {
+        14: [{"element": 2, "is_captain": True, "multiplier": 3}, {"element": 1, "is_vice_captain": True}],
+        15: [{"element": 2, "is_captain": True, "multiplier": 2}, {"element": 1, "is_vice_captain": True}],
+    }
+    data.fpl = SimpleNamespace(
+        entry_history=lambda team_id: SimpleNamespace(
+            data={"current": rows, "chips": [{"event": 14, "name": "3xc"}]}
+        ),
+        entry_picks=lambda team_id, ev: SimpleNamespace(data={"picks": picks[ev]}),
+        entry_transfers=lambda team_id: SimpleNamespace(
+            data=[{"event": 15, "element_in": 6, "element_out": 5}]
+        ),
+    )
+    played = lambda pts: {"minutes": 90, "total_points": pts}  # noqa: E731
+    stats = {
+        14: {2: played(10), 1: played(3)},
+        15: {2: {"minutes": 0, "total_points": 0}, 1: played(7), 6: played(9), 5: played(2)},
+    }
+    monkeypatch.setattr(fpl, "_model", lambda ctx: SimpleNamespace(history=stats))
+    result = run_tool(Ctx(data, team_id=42), "fpl_history", {})
+    assert [w["captain"] for w in result["weekly"]] == ["Haaland TC", "Saka (vice)"]
+    assert [w["captain_points"] for w in result["weekly"]] == [30, 14] and result["captain_points"] == 44
+    assert result["transfers"] == [
+        {"gw": 15, "out": "B.Fernandes", "in": "Son", "points_since": {"out": 2, "in": 9}, "gain": 7}
+    ]
+
+
 def test_every_tool_has_a_valid_schema():
     for t in REGISTRY.values():
         s = t.schema()["function"]

@@ -2,6 +2,7 @@ import random
 
 import pytest
 
+from pl_agent import advice as adv
 from pl_agent import optimizer as opt
 
 
@@ -109,9 +110,11 @@ def test_free_transfers_spent_and_hits():
     assert opt.free_transfers_from_history(hist({1: 0, 2: 0, 3: 0}), 4) == 3
 
 
-def test_wildcard_week_does_not_use_free_transfers():
+def test_chip_week_keeps_banked_free_transfers_without_adding_one():
+    # 2 FTs at GW3; the Wildcard uses GW3's new transfer and the banked one carries over
     h = hist({1: 0, 2: 0, 3: 14}, chips=[(3, "wildcard")])
-    assert opt.free_transfers_from_history(h, 4) == 3
+    assert opt.free_transfers_from_history(h, 4) == 2
+    assert opt.free_transfers_from_history(h, 5) == 3
 
 
 def test_best_xi_respects_formation_and_picks_captain():
@@ -131,3 +134,54 @@ def test_best_xi_respects_formation_and_picks_captain():
     assert captain == 15
     assert bench[0] == 1  # backup keeper first on bench (the better keeper starts)
     assert total == pytest.approx(sum(pts[p] for p in xi) + pts[15])
+
+
+def small_squad():
+    # a 4-4-2 of 4-point players with a 20-point captain, and a bench of zeros (id 7 is the spare defender)
+    spec = [(1, 4), (1, 0), (2, 4), (2, 4), (2, 4), (2, 4), (2, 0), (3, 4), (3, 4), (3, 4), (3, 4), (3, 0)]
+    spec += [(4, 20), (4, 4), (4, 0)]
+    players = {
+        i: {"id": i, "element_type": pos, "team": i, "now_cost": 50} for i, (pos, _) in enumerate(spec, 1)
+    }
+    xp = {i: {1: pts} for i, (_, pts) in enumerate(spec, 1)}
+    return players, xp
+
+
+@pytest.mark.parametrize(
+    "better_by,free_transfers,expected",
+    [(0.5, 5, "free"), (0.5, 1, None), (5.0, 0, None), (6.0, 0, "hit")],
+)
+def test_a_move_must_beat_the_value_of_a_free_transfer_or_a_hit(better_by, free_transfers, expected):
+    players, xp = small_squad()
+    players[16] = {"id": 16, "element_type": 2, "team": 16, "now_cost": 50}
+    xp[16] = {1: 4 + better_by}
+    squad = list(range(1, 16))
+    plan = adv.suggest_moves(players, xp, squad, {p: 50 for p in squad}, 0, [1], free_transfers)
+    if expected is None:
+        assert plan == []
+    else:
+        # the dead bench slot goes, so the displaced starter becomes useful cover
+        assert [(m["out"], m["in"], m["hit"]) for m in plan] == [(7, 16, expected == "hit")]
+
+
+def test_benched_spots_a_signing_who_would_not_start():
+    players, xp = small_squad()
+    players[16] = {"id": 16, "element_type": 2, "team": 16, "now_cost": 50}
+    squad = list(range(1, 16))
+    xp[16] = {1: 4.5}
+    assert not adv.benched(players, xp, squad, 7, 16, 1)
+    xp[16] = {1: 1.0}
+    assert adv.benched(players, xp, squad, 7, 16, 1)
+
+
+def test_chip_schedule_plays_one_chip_per_gameweek_and_holds_chips_that_do_not_expire():
+    gains = {
+        "bboost": {17: 7.1, 18: 16.6, 19: 6.8},
+        "3xc": {17: 5.5, 18: 5.9, 19: 5.9},
+        "freehit": {17: 4.7, 18: 5.3, 19: 6.7},
+    }
+    benchmark = {"bboost": 15, "3xc": 11, "freehit": 12}
+    plan, total = adv.schedule_chips(gains, set(gains), benchmark, fixed={"wildcard": 17})
+    assert plan == {"wildcard": 17, "bboost": 18, "freehit": 19} and total == 23.3
+    plan, total = adv.schedule_chips(gains, set(), benchmark, fixed={"wildcard": 17})
+    assert plan == {"wildcard": 17, "bboost": 18} and total == 16.6

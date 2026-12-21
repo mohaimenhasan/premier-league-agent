@@ -141,28 +141,230 @@ def _standings(result: dict) -> str:
     return "\n".join(lines)
 
 
+CHIP_SHORT = {"Wildcard": "WC", "Free Hit": "FH", "Bench Boost": "BB", "Triple Captain": "TC"}
+
+
 def _scorecard(result: dict) -> str:
     weeks = result["weekly"]
     lines = [
         f"**GW{weeks[0]['gw']}-GW{weeks[-1]['gw']}: {result['net_points']} points** after transfer hits "
         f"({result['average_net_points']:.2f} per week).",
+        "",
     ]
+    if vs := result.get("vs_fpl_average"):
+        lines.append(
+            f"- Beat the FPL average in {vs['weeks_above']} of {vs['weeks_compared']} finished weeks "
+            f"({vs['points_difference']:+d} points against the average in total)."
+        )
     best = ", ".join(f"GW{gw}" for gw in result["best_gameweeks"])
-    lines.append(f"Best: {best} with {max(w['net'] for w in weeks)} points.")
+    worst = ", ".join(f"GW{gw}" for gw in result.get("worst_gameweeks", []))
+    line = f"- Best: {best} with {max(w['net'] for w in weeks)} points."
+    if worst:
+        line += f" Worst: {worst} with {min(w['net'] for w in weeks)}."
+    lines.append(line)
+    extras = []
+    if "captain_points" in result:
+        extras.append(f"Captains earned {result['captain_points']} points")
+    if result.get("bench_points") is not None:
+        extras.append(f"{result['bench_points']} points were left on the bench")
+    if result.get("transfer_hits"):
+        extras.append(f"hits cost {result['transfer_hits']} points")
+    if extras:
+        lines.append("- " + "; ".join(extras) + ".")
     gained = result["places_gained"]
     if gained is not None:
         direction = "up" if gained > 0 else "down"
         change = f"{direction} {abs(gained):,} places" if gained else "unchanged"
         lines.append(
-            f"Overall rank: {result['rank_before_period']:,} to {result['overall_rank']:,} ({change})."
+            f"- Overall rank: {result['rank_before_period']:,} to {result['overall_rank']:,} ({change})."
         )
-    lines.extend(["", "| GW | Points | Hit cost | Net | Overall rank |", "|---:|---:|---:|---:|---:|"])
+    lines.extend(
+        [
+            "",
+            "| GW | Points | Average | Hits | Net | Bench | Captain | GW rank | Overall rank |",
+            "|---:|---:|---:|---:|---:|---:|:---|---:|---:|",
+        ]
+    )
+
+    def num(value) -> str:
+        return f"{value:,}" if isinstance(value, int) else "-"
+
     for row in weeks:
-        rank = f"{row['overall_rank']:,}" if row["overall_rank"] else "-"
-        lines.append(f"| {row['gw']} | {row['points']} | {row['hits']} | {row['net']} | {rank} |")
+        gw = f"{row['gw']} {CHIP_SHORT.get(row['chip'], row['chip'])}" if row.get("chip") else str(row["gw"])
+        captain = f"{row['captain']} {row['captain_points']}" if row.get("captain") else "-"
+        lines.append(
+            f"| {gw} | {row['points']} | {num(row.get('average'))} | {row['hits']} | {row['net']} | "
+            f"{num(row.get('bench_points'))} | {captain} | {num(row.get('gw_rank'))} | {num(row['overall_rank'])} |"
+        )
+    if transfers := result.get("transfers"):
+        lines.extend(
+            [
+                "",
+                "**Transfers** (points each player scored from that gameweek on)",
+                "",
+                "| GW | Out | In | Out pts | In pts | Gain |",
+                "|---:|:---|:---|---:|---:|---:|",
+            ]
+        )
+        for t in transfers:
+            gw = f"{t['gw']} {CHIP_SHORT.get(t['chip'], t['chip'])}" if t.get("chip") else str(t["gw"])
+            pts = t["points_since"]
+            lines.append(f"| {gw} | {t['out']} | {t['in']} | {pts['out']} | {pts['in']} | {t['gain']:+d} |")
+        lines.append(f"\nNet gain from these transfers: {sum(t['gain'] for t in transfers):+d} points.")
     if result["provisional_gameweeks"]:
         live = ", ".join(f"GW{gw}" for gw in result["provisional_gameweeks"])
         lines.extend(["", f"{live} is provisional. History ranks can differ from the live profile."])
+    return "\n".join(lines)
+
+
+def _form(card: dict) -> str:
+    r = card.get("last_5") or {}
+    if not r:
+        return f"{card['name']}: no recent games"
+    detail = f"{r['goals']}G {r['assists']}A, xGI {r['xgi']:.1f}"
+    if "clean_sheets" in r:
+        detail += f", {r['clean_sheets']} CS"
+    if "defcon_hits" in r:
+        detail += f", DEFCON {r['defcon_hits']}/{len(r['points'])}"
+    points = ", ".join(str(p) for p in r["points"])
+    total, starts = r["total"], r["starts"]
+    return (
+        f"{card['name']} {points} = {total} pt{'' if total == 1 else 's'} "
+        f"({starts} start{'' if starts == 1 else 's'}, {detail})"
+    )
+
+
+def _run(card: dict) -> str:
+    return f"{card['name']} {card.get('fixture_run') or '-'}"
+
+
+def _compact_fixtures(text: str) -> str:
+    """'BHA(H) 4, NFO(A) 3' -> 'BHA 4, nfo 3' (capitals home, lower case away)."""
+    return re.sub(r"(\w+)\((H|A)\) (\d)", lambda m: f"{m[1] if m[2] == 'H' else m[1].lower()} {m[3]}", text)
+
+
+def _short_flag(text: str) -> str:
+    if m := re.match(r"Rotation risk: (\d+%) chance to start", text):
+        return f"{m[1]} to start"
+    if m := re.match(r"(\d+) yellow cards", text):
+        return f"{m[1]} yellows, ban risk"
+    if m := re.match(r"Tough fixtures: average FDR ([\d.]+)", text):
+        return f"Tough run (FDR {m[1]})"
+    if text.startswith("No fixture in "):
+        return "Blank " + text.removeprefix("No fixture in ")
+    if m := re.match(r"([^,:]+)(?:, (\d+)% chance to play)?", text):
+        return f"{m[1]} {m[2]}%" if m[2] else m[1]
+    return text
+
+
+def _move_lines(i: int, m: dict, span: str, detail: str, shown: set[str]) -> list[str]:
+    """One move: headline, reasons, fixtures and form. The sold player's side is shown once."""
+    gain = m["team_gain"]
+    lines = [
+        "",
+        f"{i}. **{m['out']['name']} → {m['in']['player']}**{detail}: "
+        f"**{gain[span]:+.1f} pts** over {span}, {gain['next_gw']:+.1f} next gameweek.",
+        f"   - For: {'; '.join(m['for']) or 'nothing beyond the projection'}.",
+    ]
+    if m["against"]:
+        lines.append(f"   - Against: {'; '.join(m['against'])}.")
+    out = m["out"]
+    both = "fixture_run" in out and out["name"] not in shown
+    lines.append(f"   - Fixtures (FDR): {_run(m['in'])}" + (f" | {_run(out)}" if both else ""))
+    lines.append(f"   - Last 5: {_form(m['in'])}" + (f" | {_form(out)}" if both else ""))
+    shown.add(out["name"])
+    if m.get("alternatives"):
+        lines.append(f"   - Alternatives: {'; '.join(m['alternatives'])}")
+    return lines
+
+
+def _transfer_report(result: dict) -> str:
+    span = result["gameweeks"]
+    lines = [
+        f"**Transfer advice, {span}**: {result['free_transfers']} free transfers, "
+        f"£{result['bank']:.1f}m in the bank.",
+    ]
+    if result.get("chips"):
+        lines.extend(["", f"> **Chips:** {result['chips']}"])
+    shown: set[str] = set()
+    moves = result.get("suggested_moves") or []
+    if moves:
+        lines.extend(["", "**Suggested moves**"])
+    for i, m in enumerate(moves, 1):
+        lines.extend(_move_lines(i, m, span, f", {m['transfer']}, £{m['bank_after']:.1f}m left", shown))
+    if result.get("suggestion"):
+        lines.extend(["", result["suggestion"]])
+    options = result.get("replacement_options") or []
+    if options:
+        lines.extend(["", "**Other replacements**" if moves else "**Replacement options**"])
+    selling = {card["name"]: card for card in result.get("selling") or []}
+    for i, m in enumerate(options, 1):
+        name = m["move"].split(" -> ")[0]
+        lines.extend(_move_lines(i, {**m, "out": selling.get(name, {"name": name})}, span, "", shown))
+    lines.extend(
+        [
+            "",
+            f"**Your squad**, weakest link first (xP over {span}; best swap = that one transfer on its own)",
+            "",
+            "| Player | Sell | xP | Fixtures (FDR) | Last 5 | Best swap | Flags |",
+            "|:---|---:|---:|:---|---:|:---|:---|",
+        ]
+    )
+    for row in result["squad"]:
+        last5 = row["last_5_points"] if row["last_5_points"] is not None else "-"
+        swap = row.get("best_swap", "-").removesuffix(" pts")
+        flags = ", ".join(_short_flag(f) for f in row.get("flags", [])) or "-"
+        lines.append(
+            f"| {row['player']} | £{row['sell_price']:.1f}m | {row['xp']:.1f} | "
+            f"{_compact_fixtures(row['fixtures']) or '-'} | {last5} | {swap} | {flags} |"
+        )
+    lines.extend(
+        [
+            "",
+            "_Fixtures: capitals = home, lower case = away; FDR is FPL's 1 (easy) to 5 (hard) rating._",
+            "",
+            f"_{result['method']}_",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _chip_report(result: dict) -> str:
+    lines = ["**Chips**", ""]
+    lines.extend(f"- {line}" for line in result["advice"])
+    if result.get("chips_available"):
+        lines.extend(["", "Available:"])
+        lines.extend(f"- {chip}: {window}" for chip, window in result["chips_available"].items())
+    if squad := result.get("wildcard_squad"):
+        lines.extend(
+            [
+                "",
+                "**Wildcard squad**",
+                f"- Out: {', '.join(squad['transfers_out']) or '-'}",
+                f"- In: {', '.join(squad['transfers_in']) or '-'}",
+                f"- XI: {', '.join(squad['starting_xi'])}",
+                f"- Bench: {', '.join(squad['bench'])}; £{squad['bank_after']:.1f}m left",
+            ]
+        )
+    weeks = result.get("gameweeks") or []
+    if weeks and "bench_boost_gain" in weeks[0]:
+        lines.extend(
+            [
+                "",
+                "With your current squad, projected gain per gameweek:",
+                "",
+                "| GW | Bench Boost | Triple Captain | Free Hit | Doubles | Blanks |",
+                "|---:|---:|:---|---:|:---|:---|",
+            ]
+        )
+        for w in weeks:
+            fh = w.get("free_hit_gain")
+            lines.append(
+                f"| {w['gameweek']} | {w['bench_boost_gain']:+.1f} | {w['triple_captain_gain']:+.1f} "
+                f"({w['triple_captain_pick']}) | {'-' if fh is None else f'{fh:+.1f}'} | "
+                f"{', '.join(w['teams_with_double']) or '-'} | {', '.join(w['teams_with_blank']) or '-'} |"
+            )
+    lines.extend(["", f"_{result['note']}_"])
     return "\n".join(lines)
 
 
@@ -309,7 +511,7 @@ class Agent:
                 else:
                     result = run_tool(self.ctx, call.name, call.arguments)
                     ok = "error" not in result
-                    out = compact(result, self.s.max_tool_chars)
+                    out = compact(result, self.s.tool_chars)
                     seen[key] = out
                     evidence.append(out)
                 used.append({"name": call.name, "args": call.arguments, "ok": ok})
@@ -336,7 +538,12 @@ class Agent:
         result = run_tool(self.ctx, name, args)
         ok = "error" not in result
         if ok:
-            text = _scorecard(result) if name == "fpl_history" else _standings(result)
+            render = {
+                "fpl_history": _scorecard,
+                "transfer_advice": _transfer_report,
+                "chip_advice": _chip_report,
+            }.get(name, _standings)
+            text = render(result)
             text += f"\n\n{result['source']} - {result['as_of']}"
         else:
             text = f"Couldn't load the report: {result['error']}"

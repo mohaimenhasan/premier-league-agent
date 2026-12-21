@@ -7,9 +7,14 @@ and an ordered bench, with transfers, bank and free-transfer roll-over:
 
     F[g+1] = min(5, max(0, F[g] - T[g]) + 1),   hits[g] >= T[g] - F[g]
 
+A Wildcard or Free Hit week uses that week's new free transfer and keeps the banked
+ones, so F[g+1] = F[g] after a chip week.
+
 Objective (decay d, default 0.9):
     sum_g d^g * ( sum_p xp[p,g] * (xi + captain + 0.05*vice + bench weights) - 4 * hits[g] )
     + 1.5 * free transfers left at the end
+
+In a planned Bench Boost week every bench player counts in full.
 
 Simplifications (stated so answers can mention them): future prices are fixed at
 today's price, a player sold during the plan isn't bought back, and bench weights
@@ -43,6 +48,7 @@ class Options:
     pool_per_position: int = 30
     lock: set[int] = field(default_factory=set)
     ban: set[int] = field(default_factory=set)
+    bench_boost: set[int] = field(default_factory=set)  # gameweeks where the whole bench scores
     time_limit: int = 60
 
 
@@ -202,7 +208,7 @@ def optimise(
         n_tr = pulp.lpSum(buy[(p, g)] for p in P)
         if g == 0 and opts.wildcard_now:
             m += hits[g] == 0
-            m += ft[g + 1] <= ft[g] + 1  # chip weeks don't use free transfers; +1 still arrives
+            m += ft[g + 1] <= ft[g]  # the chip uses this week's free transfer; banked ones are kept
         else:
             m += n_tr <= opts.max_transfers_per_gw
             m += hits[g] >= n_tr - ft[g]
@@ -212,10 +218,14 @@ def optimise(
     obj = []
     for g in G:
         w = opts.decay**g
+        boost = events[g] in opts.bench_boost
         for p in P:
-            bench_val = BENCH_GK_W * bench[0][(p, g)] + pulp.lpSum(
-                BENCH_OUTFIELD_W[k - 1] * bench[k][(p, g)] for k in (1, 2, 3)
-            )
+            if boost:
+                bench_val = pulp.lpSum(bench[k][(p, g)] for k in range(4))
+            else:
+                bench_val = BENCH_GK_W * bench[0][(p, g)] + pulp.lpSum(
+                    BENCH_OUTFIELD_W[k - 1] * bench[k][(p, g)] for k in (1, 2, 3)
+                )
             obj.append(w * x[(p, g)] * (xi[(p, g)] + cap[(p, g)] + VICE_W * vc[(p, g)] + bench_val))
             obj.append(-0.001 * buy[(p, g)])  # break ties toward fewer moves
         obj.append(-w * opts.hit_cost * hits[g])
@@ -268,7 +278,8 @@ def free_transfers_from_history(history: dict, next_event: int) -> int:
     """Estimate free transfers available for next_event from a manager's public history.
 
     F starts at 1 before GW2 (GW1 transfers are unlimited), then
-    F[next] = min(5, max(0, F - T) + 1); Wildcard/Free Hit weeks don't use them up.
+    F[next] = min(5, max(0, F - T) + 1); a Wildcard/Free Hit week uses that week's new
+    transfer and keeps the banked ones, so F is unchanged.
     FPL sometimes grants extra transfers (e.g. tournament top-ups) that this can't see,
     so the answer is an estimate and users can override it.
     """
@@ -282,7 +293,6 @@ def free_transfers_from_history(history: dict, next_event: int) -> int:
         h = by_event.get(ev)
         t = h["event_transfers"] if h else 0
         if chips.get(ev) in ("wildcard", "freehit"):
-            f = min(5, f + 1)
             continue
         f = min(5, max(0, f - t) + 1)
     return f

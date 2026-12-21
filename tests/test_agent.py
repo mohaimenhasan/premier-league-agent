@@ -7,6 +7,7 @@ from pl_agent import agent as agent_mod
 from pl_agent.agent import Agent, compact, unsupported_numbers
 from pl_agent.config import Settings
 from pl_agent.providers import Reply, ToolCall
+from pl_agent.router import report_request
 
 
 def test_compact_trims_lists_not_values():
@@ -20,6 +21,14 @@ def test_compact_trims_lists_not_values():
 
 def test_compact_leaves_small_results_alone():
     assert json.loads(compact({"a": [1, 2]}, 100)) == {"a": [1, 2]}
+
+
+def test_tool_output_budget_depends_on_where_the_model_runs():
+    azure = "https://example.openai.azure.com/openai/v1"
+    assert Settings().tool_chars == 4000  # small local model
+    assert Settings(model="deepseek-v4.1-flash:cloud").tool_chars == 16000
+    assert Settings(base_url=azure, model="gpt").tool_chars == 16000
+    assert Settings(base_url=azure, max_tool_chars=900).tool_chars == 900
 
 
 def test_unsupported_numbers_allows_rounding_and_ignores_context_numbers():
@@ -255,6 +264,61 @@ def test_skip_and_general_questions_do_not_require_a_team(monkeypatch):
     assert agent.ask("Best FPL captains for GW17?").text == "Captain options"
     assert agent.ask("How do I change my captain?").text == "Rules"
     assert agent.ask("Arsenal's next 3 fixtures").text == "Fixtures"
+
+
+def test_transfer_and_chip_requests_are_reported_without_the_model(monkeypatch):
+    def card(name, player, run):
+        form = {"points": [2, 10], "total": 12, "starts": 2, "goals": 1, "assists": 0, "xgi": 0.8}
+        return {"name": name, "player": player, "fixture_run": run, "risks": [], "last_5": form}
+
+    move = {
+        "out": card("Iwobi", "Iwobi (FUL MID) £5.4m", "BHA(H) 4"),
+        "in": card("Rudoni", "Rudoni (COV MID) £5.1m", "CHE(H) 3"),
+        "transfer": "free transfer",
+        "team_gain": {"GW17-21": 6.3, "next_gw": 1.3},
+        "bank_after": 0.5,
+        "for": ["Takes penalties"],
+        "against": [],
+        "alternatives": [],
+    }
+    squad_row = {
+        "player": "Rodon (LEE, DEF)",
+        "sell_price": 4.2,
+        "xp": 3.1,
+        "fixtures": "AVL(A) 3, EVE(H) 3",
+        "last_5_points": 1,
+        "best_swap": "Ajayi £4.2m +3.0 pts",
+        "flags": ["Rotation risk: 13% chance to start GW17"],
+    }
+    results = {
+        "transfer_advice": {
+            "gameweeks": "GW17-21",
+            "free_transfers": 2,
+            "bank": 0.2,
+            "suggested_moves": [move],
+            "squad": [squad_row],
+            "method": "Projections.",
+            "source": "FPL",
+            "as_of": "now",
+        },
+        "chip_advice": {
+            "advice": ["GW18 Bench Boost (+16.6)"],
+            "note": "Projections.",
+            "source": "FPL",
+            "as_of": "now",
+        },
+    }
+    agent, calls = make_agent(FakeProvider([]), monkeypatch=monkeypatch, results=results)
+    agent.s.team_id = 77
+    agent.reset()
+    text = agent.ask("What transfers should I make this week?").text
+    assert "**Iwobi → Rudoni (COV MID) £5.1m**, free transfer, £0.5m left: **+6.3 pts**" in text
+    assert "| avl 3, EVE 3 | 1 | Ajayi £4.2m +3.0 | 13% to start |" in text
+    assert "GW18 Bench Boost" in agent.ask("chip advice").text
+    assert calls == [("transfer_advice", {"team_id": 77}), ("chip_advice", {"team_id": 77})]
+    # questions that need reasoning still go to the model
+    assert report_request("Plan my transfers for the next 3 gameweeks") is None
+    assert report_request("Should I sell Havertz?") is None
 
 
 def test_unexpected_manager_tool_never_uses_a_guessed_id(monkeypatch):

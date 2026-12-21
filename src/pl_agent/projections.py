@@ -171,6 +171,10 @@ class Model:
     fixtures: dict[int, list[FixtureView]]  # team -> upcoming fixtures in the horizon
     profiles: dict[int, PlayerProfile]
     xp: dict[int, dict] = field(default_factory=dict)
+    history: dict[int, dict[int, dict]] = field(default_factory=dict)  # gameweek -> player -> live stats
+    results: dict[int, dict[int, list[dict]]] = field(
+        default_factory=dict
+    )  # team -> gameweek -> played fixtures
 
 
 def _finished_events(data: Data) -> list[int]:
@@ -401,7 +405,16 @@ def build(data: Data, horizon: int = 5) -> Model:
         fixtures[h].append(FixtureView(f["id"], f["event"], h, a, True, ko, lh, la, f["team_h_difficulty"]))
         fixtures[a].append(FixtureView(f["id"], f["event"], a, h, False, ko, la, lh, f["team_a_difficulty"]))
 
-    model = Model(events, mu, home_adv, teams, fixtures, _profiles(data, players, finished, hist, team_fx))
+    model = Model(
+        events,
+        mu,
+        home_adv,
+        teams,
+        fixtures,
+        _profiles(data, players, finished, hist, team_fx),
+        history=hist,
+        results=team_fx,
+    )
     scoring = data.bootstrap().get("game_config", {}).get("scoring", {})
     for pid, p in players.items():
         model.xp[pid] = score_player(model, p, scoring)
@@ -460,6 +473,8 @@ def score_fixture(
         "event": fx.event,
         "opponent": fx.opponent,
         "home": fx.home,
+        "fdr": fx.fdr,
+        "team_xg": round(fx.lam_for, 2),
         "availability": round(a, 2),
         "p_start": round(p_start, 2),
         "p_60": round(p60, 2),

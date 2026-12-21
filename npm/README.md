@@ -14,7 +14,7 @@ For Azure, run `pl-agent login azure`. **Sign in with Microsoft** uses the [Azur
 
 Paste API keys only at the hidden prompt, never in chat. Keys go in your computer's password store. API usage may cost extra. Local Ollama needs no key. Use `/login` in chat to switch providers, or `pl-agent logout` to disconnect.
 
-For questions about your own squad, enter your FPL team ID or paste your Points page URL when prompted. The ID is the number after `/entry/`. Use `/history` for your last eight gameweeks and `/table` for Premier League standings. Chat remembers your team until you exit or type `/reset`. To save it across sessions (no password):
+For questions about your own squad, enter your FPL team ID or paste your Points page URL when prompted. The ID is the number after `/entry/`. Use `/transfers` for suggested moves with the evidence, `/chips` for a chip plan, `/history` for your last eight gameweeks and `/table` for Premier League standings. Chat remembers your team until you exit or type `/reset`. To save it across sessions (no password):
 
 ```sh
 pl-agent connect --team-id 1234567       # the number in your Points page URL

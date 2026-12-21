@@ -17,8 +17,7 @@ jobs:
         include:
           - os: windows-latest
             python: "3.12"
-          - os: macos-latest
-            python: "3.12"
+    # macOS runs in macos.yml, so a queued macOS runner can't hold up publishing.
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -31,8 +31,9 @@ num_ctx = {num_ctx}
 HELP_CHAT = """Ask anything about the Premier League or FPL. Examples:
   who should I captain this week?
   best midfielders under 7m for the next 5 gameweeks
-  plan my transfers (you can paste your FPL team ID or Points URL when prompted)
+  should I sell Havertz?   |   when should I use my chips?   |   how has my team done lately?
   Arsenal's next 3 fixtures   |   league table   |   live scores   |   who's injured at Chelsea?
+Quick reports: /transfers  /chips  /history  /table (paste your FPL team ID or Points URL when asked)
 Type / for all commands, or /login to change provider or model."""
 
 CHAT_COMMANDS = {
@@ -40,6 +41,8 @@ CHAT_COMMANDS = {
     "/model": "Show your current model",
     "/table": "Show the Premier League standings",
     "/history": "Show your last eight FPL gameweeks",
+    "/transfers": "Suggest transfers for your FPL team, with the evidence",
+    "/chips": "Plan your FPL chips",
     "/tools": "List football tools",
     "/reset": "Clear this conversation",
     "/help": "Show example questions",
@@ -134,7 +137,9 @@ class Printer:
             self._stop()
             args = ", ".join(f"{k}={v!r}" for k, v in p["args"].items())
             self.c.print(f"[dim]  > {p['name']}({args})[/]")
+            self._spin("working it out...")
         elif kind == "tool_end":
+            self._stop()
             if not p["ok"]:
                 self.c.print(f"[yellow]    {p['preview'][:160]}[/]")
             elif self.verbose:
@@ -197,8 +202,9 @@ def _chat_prompt(console):
 def _command_menu(console) -> str:
     while True:
         console.print("\n[bold]Chat commands[/]")
+        width = max(len(c) for c in CHAT_COMMANDS)
         for number, (command, description) in enumerate(CHAT_COMMANDS.items(), 1):
-            console.print(f"  {number}. [bold cyan]{command:<7}[/]  {description}")
+            console.print(f"  {number:>2}. [bold cyan]{command:<{width}}[/]  {description}")
         choice = console.input("Number or command (Enter to return to chat): ").strip().lower()
         if not choice:
             return ""
@@ -262,6 +268,10 @@ def cmd_chat(s: Settings, args) -> int:
             q = "Premier League table"
         elif q == "/history":
             q = "How did I do over the past 8 weeks?"
+        elif q == "/transfers":
+            q = "Transfer advice"
+        elif q == "/chips":
+            q = "Chip advice"
         printer.streamed = False
         try:
             answer = agent.ask(q, stream=not args.no_stream)

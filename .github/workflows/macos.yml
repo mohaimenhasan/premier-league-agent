@@ -1,0 +1,38 @@
+name: macOS
+
+# Hosted macOS runners are often short of capacity and GitHub drops jobs that wait too long.
+# This runs on its own so a queued macOS job can't stop release.yml from publishing.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Unit tests
+        run: pytest -q
+      - name: CLI smoke
+        run: |
+          pl-agent --version
+          pl-agent tools
+      - name: Launcher smoke
+        run: |
+          python -m pip wheel --no-deps --wheel-dir npm/dist .
+          node npm/bin/pl-agent.js --version
+          node npm/bin/pl-agent.js tools > /dev/null
+          cd npm && npm pack --dry-run

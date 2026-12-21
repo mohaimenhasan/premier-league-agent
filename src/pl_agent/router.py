@@ -216,10 +216,22 @@ _COUNTS = {
     word: n
     for n, word in enumerate("one two three four five six seven eight nine ten eleven twelve".split(), 1)
 }
+_WEEK = r"(?: (?:this|next) (?:week|gameweek|gw))?"
+_TRANSFER_REQUEST = re.compile(
+    r"(?:(?:give me |show me |get )?(?:my )?(?:fpl )?transfer (?:advice|suggestions|recommendations|targets)"
+    r"|(?:suggest|recommend) (?:some |my )?transfers"
+    r"|(?:what|which) transfers? should i (?:make|do)"
+    r"|who should i (?:transfer(?: in| out)?|sell|buy|bring in|get in))" + _WEEK
+)
+_CHIP_REQUEST = re.compile(
+    r"(?:(?:give me |show me )?(?:my )?(?:fpl )?chip (?:advice|plan|strategy)"
+    r"|when should i (?:use|play) my chips"
+    r"|(?:what|which) chips? should i (?:use|play)(?: and when)?)" + _WEEK
+)
 
 
 def report_request(question: str) -> tuple[str, dict] | None:
-    """Only standalone requests for a table or scorecard, not questions asking for analysis."""
+    """Only standalone requests for a table, scorecard or advice report, not questions asking for analysis."""
     text = " ".join(question.lower().split()).strip(" !?.").removeprefix("please ").removesuffix(" please")
     if table := _TABLE_REQUEST.fullmatch(text):
         return "league_table", {"view": table[1] or "overall"}
@@ -228,6 +240,10 @@ def report_request(question: str) -> tuple[str, dict] | None:
         last = int(count) if count.isdecimal() else _COUNTS.get(count, 0)
         if 1 <= last <= 38:
             return "fpl_history", {"last": last, "completed_only": bool(history[2])}
+    if _TRANSFER_REQUEST.fullmatch(text):
+        return "transfer_advice", {}
+    if _CHIP_REQUEST.fullmatch(text):
+        return "chip_advice", {}
     return None
 
 

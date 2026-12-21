@@ -19,8 +19,12 @@ Official rules: https://fantasy.premierleague.com/help/rules
 ## Transfers
 - You get 1 free transfer per gameweek. Unused free transfers roll over, up to a maximum of 5.
 - Each extra transfer costs 4 points (a "hit").
-- Wildcard and Free Hit don't use up your saved free transfers.
+- Wildcard and Free Hit don't use up your saved free transfers, but you don't gain one that week either: you keep the same number for the next gameweek.
 - Transfers before the first gameweek deadline are unlimited and free.
+
+## Suspensions
+- Premier League yellow-card bans: 5 yellows by the club's 19th league match means a 1-match ban; 10 by the 32nd, 2 matches; 15, 3 matches.
+- A red card is a ban of at least 1 match. Suspended players score 0 and are flagged in FPL.
 
 ## Player prices
 - Prices change during the season based on transfers in and out. FPL publishes a price-change predictor.

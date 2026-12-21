@@ -67,7 +67,9 @@ The ID is the number after `/entry/` in your Points page URL. For example, `fant
 pl-agent connect --team-id 1234567
 ```
 
-Type `/history` or ask "How did I do over the past 8 weeks?" for weekly scores, transfer costs and rank movement. The latest week may still be provisional. For finished weeks only, ask for the last eight completed gameweeks or run `pl-agent tool fpl_history last=8 completed_only=true` with a saved team ID. For the full Premier League standings, type `/table`.
+Type `/history` or ask "How did I do over the past 8 weeks?" for weekly scores against the FPL average, captain points, bench points, transfer costs, rank movement and how each transfer has paid off. The latest week may still be provisional. For finished weeks only, ask for the last eight completed gameweeks or run `pl-agent tool fpl_history last=8 completed_only=true` with a saved team ID. For the full Premier League standings, type `/table`.
+
+Type `/transfers` for suggested moves with the evidence behind each one: the projected gain for your team, fixtures and their difficulty, the last 5 games (points, goals, assists, xGI, starts), set pieces, price changes and the reasons against. It also reviews every player in your squad, weakest first. Ask "Should I sell Havertz?" to see his best replacements. Type `/chips` for a chip plan; when chips are about to expire it fits them in one per gameweek.
 
 You can also include `team ID 1234567` in a question. Interactive `pl-agent ask` prompts when needed. Piped output and `ask --json` never wait for input; JSON includes `"needs_team_id": true` when the ID is missing.
 
@@ -149,6 +151,7 @@ pl-agent ask --json "league table"        # machine-readable
 pl-agent tools                            # list the data tools
 pl-agent tool captain_picks limit=5       # run a tool directly, no model needed (JSON out)
 pl-agent tool plan_transfers team_id=1234567 horizon=5
+pl-agent tool transfer_advice team_id=1234567 sell=Havertz
 pl-agent tool best_players sort_by=value position=MID max_price=7
 
 pl-agent check                            # verify live data accuracy
@@ -158,7 +161,7 @@ pl-agent backtest                         # how well the points model did on pas
 Things you can ask:
 
 - *Who should I captain?* · *Best midfielders under £7m for the next 5 gameweeks* · *Differentials under 10% owned*
-- *Plan my transfers* · *When should I play my Bench Boost?* · *Is it worth wildcarding now?*
+- *Plan my transfers* · *Should I sell Havertz?* · *When should I play my Bench Boost?* · *Is it worth wildcarding now?*
 - *Who's injured at Chelsea and when are they back?* · *Which players will rise in price tonight?*
 - *Live scores* · *Who scored for Newcastle at Brentford?* · *Show the table* · *Spurs' last 5 results*
 - *Most assists this season* · *Compare Haaland, Isak and Calvert-Lewin* · *How do autosubs work?*
@@ -170,7 +173,7 @@ Save your team id with `pl-agent connect` (above) so you don't have to repeat it
 | Skill | Tools |
 |---|---|
 | Core | `gameweek_info`, `find_player` |
-| FPL | `player_profile`, `compare_players`, `best_players`, `injuries`, `fixture_difficulty`, `price_changes`, `gameweek_points`, `fpl_team`, `fpl_history`, `mini_league`, `captain_picks`, `plan_transfers`, `chip_advice` |
+| FPL | `player_profile`, `compare_players`, `best_players`, `injuries`, `fixture_difficulty`, `price_changes`, `gameweek_points`, `fpl_team`, `fpl_history`, `mini_league`, `captain_picks`, `transfer_advice`, `plan_transfers`, `chip_advice` |
 | Matches | `fixtures`, `live_scores`, `match_details` |
 | Table | `league_table`, `team_form` |
 | Stats | `stat_leaders`, `player_season_stats`, `team_stats` |
