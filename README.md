@@ -15,7 +15,7 @@ Arsenal's next 3 fixtures (as of 21 Dec 2026 01:45 UTC):
 
 - **Live football data.** Reading public stats from FPL and premierleague.com (Opta) needs no API key.
 - **Your team, safely.** Save your FPL team id, and optionally import your exact selling prices and free transfers from your own browser. No password, ever.
-- **Pick your AI.** Use your own OpenAI, Claude or Gemini API key, or run Ollama locally without a key.
+- **Pick your AI.** Use your own key for OpenAI, Claude, Gemini, Azure OpenAI, OpenRouter, Groq and more, run Ollama locally without a key, or bring any OpenAI-compatible address.
 - **Real maths.** Expected points come from a component model (minutes, xG/xA, clean-sheet odds, bonus, defensive contributions). Transfers, captain, bench and chips come from a mixed-integer solver. The language model never does the maths.
 - **Checked accuracy.** Every number in an answer is checked against the data the tools returned. A daily job cross-checks the two official sources and diffs the data day to day. See [Accuracy](#accuracy).
 - **Works in other apps.** `pl-agent mcp` exposes every tool to Claude Desktop, Claude Code, VS Code, Cursor and other MCP clients.
@@ -28,7 +28,7 @@ Arsenal's next 3 fixtures (as of 21 Dec 2026 01:45 UTC):
 npx premier-league-agent
 ```
 
-1. Choose **OpenAI**, **Claude**, **Gemini**, or **Ollama**.
+1. Choose your AI from the menu: type a number or a name, like `groq`.
 2. For cloud AI, open the link shown, create an API key and paste it at the hidden prompt. Press Enter even though you can't see the key. Never paste it into chat.
 3. Ask a question, for example "Who should I captain?" The agent will ask for your [FPL team ID](#connect-your-fpl-team) if it needs your squad.
 
@@ -87,22 +87,50 @@ The file stays on your computer and is ignored once the next deadline passes. Ev
 
 ## Pick a model
 
-Run `pl-agent login` to change provider or replace a key. In chat, `/login` starts a fresh conversation when you switch. The app checks which models your key can access and picks one for you.
+Run `pl-agent login` to change provider or replace a key, or jump straight to one with `pl-agent login groq`. In chat, `/login` starts a fresh conversation when you switch. The app walks you through getting a key, then lists the models your account can use, with fast, low-cost ones first. Press Enter to take the first, type a number, or type a word to search. A final one-message test catches a wrong key, missing credit or a mistyped model name before you start chatting.
 
-| Setup | How |
+| Setup | Where to get a key |
 |---|---|
-| **1. OpenAI** | [Create a key on the OpenAI Platform](https://platform.openai.com/api-keys) |
-| **2. Claude** | [Create a key in the Claude Console](https://platform.claude.com/keys/api-keys) |
-| **3. Gemini** | [Create a key in Google AI Studio](https://aistudio.google.com/apikey) |
-| **4. Ollama** | [Install Ollama](https://ollama.com/download), then run `ollama pull nemotron-3-nano:4b`. No key needed for local models. |
+| **OpenAI** | [OpenAI Platform](https://platform.openai.com/api-keys) |
+| **Claude** | [Claude Console](https://platform.claude.com/keys/api-keys) |
+| **Gemini** | [Google AI Studio](https://aistudio.google.com/apikey) |
+| **Ollama** | [Install Ollama](https://ollama.com/download), then run `ollama pull nemotron-3-nano:4b`. No key needed for local models. |
+| **Azure OpenAI** | Your own deployment. See [Azure OpenAI and other addresses](#azure-openai-and-other-addresses). |
+| **OpenRouter** | [openrouter.ai/keys](https://openrouter.ai/keys) |
+| **Groq** | [console.groq.com/keys](https://console.groq.com/keys) |
+| **Mistral** | [console.mistral.ai/api-keys](https://console.mistral.ai/api-keys) |
+| **xAI Grok** | [console.x.ai](https://console.x.ai/team/default/api-keys) |
+| **Together AI** | [api.together.ai](https://api.together.ai/settings/projects/~current/api-keys) |
+| **Fireworks AI** | [app.fireworks.ai](https://app.fireworks.ai/settings/users/api-keys) |
+| **Cerebras** | [cloud.cerebras.ai](https://cloud.cerebras.ai) |
+| **Hugging Face** | [Create a token](https://huggingface.co/settings/tokens/new?ownUserPermissions=inference.serverless.write&tokenType=fineGrained) |
+| **NVIDIA** | [build.nvidia.com](https://build.nvidia.com/explore/discover) |
+| **DeepSeek** | [platform.deepseek.com](https://platform.deepseek.com/api_keys) |
+| **DeepInfra** | [deepinfra.com/dash/keys](https://deepinfra.com/dash/keys) |
+| **Nebius** | [tokenfactory.nebius.com](https://tokenfactory.nebius.com/project/api-keys) |
+| **Other address** | Any OpenAI-compatible service. See below. |
 
-Cloud providers receive your questions and tool results, including team details if you ask about your squad. API usage can cost extra even if you pay for a chat subscription. The setup saves keys in your computer's password store, not in the config file. If no store is available, chat can use the key for the current session only. `pl-agent logout` removes the saved provider keys and selection, not your FPL team ID. It doesn't revoke keys at the provider.
+Some providers need credit or a payment method before a key works. The menu notes which. The key flows were checked against provider documentation and a local test server, not live accounts, so if a provider's setup page has moved, use **Other address** and open an issue.
+
+Cloud providers receive your questions and tool results, including team details if you ask about your squad. API usage can cost extra even if you pay for a chat subscription. The setup saves keys in your computer's password store, not in the config file, and a key saved for one address is only ever sent to that address. If no store is available, chat can use the key for the current session only. `pl-agent logout` removes the saved provider keys and selection, not your FPL team ID. It doesn't revoke keys at the provider.
 
 Already configured? The setup skips existing model settings, non-interactive runs, JSON, MCP and direct tools. For a custom OpenAI-compatible endpoint, set `PL_AGENT_BASE_URL`, `PL_AGENT_MODEL` and `PL_AGENT_API_KEY`. Environment variables override `~/.config/pl-agent/config.toml`. Use `pl-agent doctor` to check connectivity.
 
 Optional: set `escalate_model` to a stronger model. If it lives at a different endpoint, set `escalate_base_url` and provide a separate `PL_AGENT_ESCALATE_API_KEY`. When an answer contains a number that isn't in the fetched data, that model reviews the answer. Without it, you get a warning note instead.
 
 On a CPU-only machine a 4B model needs about 1–2 minutes per answer. The prompt is kept under ~2,000 tokens so that stays practical. A cloud model answers in seconds.
+
+### Azure OpenAI and other addresses
+
+Choose **Azure OpenAI** if you host a model on Azure. You need three things from the [Azure portal](https://portal.azure.com):
+
+1. **Endpoint**: open your resource, then *Keys and Endpoint*. You can paste the endpoint or just the resource name.
+2. **Key**: *Key 1* on the same page. Microsoft Entra ID sign-in isn't supported, so a key is required.
+3. **Deployment name**: the name you gave your model under *Model deployments*. This is case-sensitive.
+
+Choose **Other address** for anything else that speaks the OpenAI API, such as a company gateway, LM Studio, vLLM or a provider not listed (Cloudflare Workers AI, AWS Bedrock, Moonshot, Z.ai, MiniMax and similar). Paste its address (usually ending in `/v1`), the key if it uses one, and pick from the models it lists or type a name. Plain `http://` is only accepted for `localhost`, private network addresses and `.local` names, so your key is never sent unencrypted over the internet.
+
+Some services behave differently from the standard API, for example models that insist on their own temperature. The app retries without the setting if the service rejects it. A few providers (such as Moonshot) require extra reasoning fields that this app doesn't send yet, so they may fail partway through a conversation.
 
 ## Use it
 

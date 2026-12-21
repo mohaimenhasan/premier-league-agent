@@ -16,6 +16,7 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -65,13 +66,52 @@ def _parse_args(raw) -> dict:
         return {}
 
 
+AZURE_SUFFIXES = (
+    ".openai.azure.com",
+    ".services.ai.azure.com",
+    ".cognitiveservices.azure.com",
+    ".openai.azure.us",
+)
+
+
+def host_of(url: str) -> str:
+    return (urlsplit(url if "//" in url else "//" + url).hostname or "").lower()
+
+
+def is_azure(url: str) -> bool:
+    return host_of(url).endswith(AZURE_SUFFIXES)
+
+
+def azure_endpoint(text: str) -> tuple[str, str] | None:
+    """Turn what a user copies from Azure into (v1 base URL, deployment name or "").
+
+    Accepts a resource endpoint, a v1 URL, or the full target URI shown on a deployment page.
+    Only https URLs on Azure OpenAI hosts are accepted.
+    """
+    parts = urlsplit(text.strip())
+    host = host_of(text)
+    if parts.scheme != "https" or not host.endswith(AZURE_SUFFIXES):
+        return None
+    deployment = ""
+    found = re.search(r"/openai/deployments/([^/?#]+)", parts.path)
+    if found:
+        deployment = unquote(found.group(1))
+    return f"https://{host}/openai/v1", deployment
+
+
+def canonical_url(url: str) -> str:
+    azure = azure_endpoint(url) if is_azure(url) else None
+    return azure[0] if azure else url.strip().rstrip("/")
+
+
 def is_ollama(base_url: str) -> bool:
-    return ":11434" in base_url or "ollama" in base_url.lower()
+    return not is_azure(base_url) and (":11434" in base_url or "ollama" in base_url.lower())
 
 
 OPENAI = "https://api.openai.com/v1"
 CLAUDE = "https://api.anthropic.com/v1"
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
+DEEPSEEK = "https://api.deepseek.com"
 
 
 class ChatProvider:
@@ -84,11 +124,14 @@ class ChatProvider:
         num_ctx: int = 16384,
         native_ollama: bool | None = None,
     ):
-        self.base_url = base_url.rstrip("/")
+        self.azure = is_azure(base_url)
+        self.base_url = canonical_url(base_url)
         self.model = model
         self.api_key = api_key
         self.num_ctx = num_ctx
-        self.native = is_ollama(base_url) if native_ollama is None else native_ollama
+        self.native = is_ollama(self.base_url) if native_ollama is None else native_ollama
+        # Some hosted models only accept their default temperature.
+        self.send_temperature = not self.azure and self.base_url not in (OPENAI, CLAUDE, GEMINI)
         headers = {"Content-Type": "application/json"}
         if api_key and not self.native:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -132,11 +175,27 @@ class ChatProvider:
         headers = {"anthropic-version": "2023-06-01"} if self.base_url == CLAUDE else {}
         r = self.client.get(f"{self.base_url}/models", headers=headers)
         r.raise_for_status()
-        return [m["id"].removeprefix("models/") for m in r.json()["data"]]
+        data = r.json()
+        items = data["data"] if isinstance(data, dict) else data  # some services return a bare list
+        return [str(m.get("id") or m["name"]).removeprefix("models/") for m in items]
+
+    def check_chat(self) -> None:
+        """One tiny request that proves the URL, key and model name all work together."""
+        send = self._ollama if self.native else self._openai
+        send([{"role": "user", "content": "Reply with just: ok"}], None, None, 0)
 
     def ping(self) -> str:
         """Cheap connectivity check; returns a short description."""
-        names = self.available_models()
+        if self.azure:  # Azure's model list shows base models, not your deployment names
+            self.check_chat()
+            return f"ok (deployment {self.model} answered)"
+        try:
+            names = self.available_models()
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code not in (404, 405, 501):
+                raise
+            self.check_chat()  # this service has no model list; a tiny chat proves the setup
+            return f"ok (model {self.model} answered)"
         if self.native:
             ok = any(n == self.model or n.split(":")[0] == self.model for n in names) or self.model.endswith(
                 "cloud"
@@ -147,9 +206,21 @@ class ChatProvider:
     # -- OpenAI-compatible -------------------------------------------------------
 
     def _openai(self, messages, tools, on_token, temperature) -> Reply:
+        try:
+            return self._openai_request(messages, tools, on_token, temperature)
+        except httpx.HTTPStatusError as e:
+            rejected = e.response.status_code == 400 and "temperature" in e.response.text.lower()
+            if not (self.send_temperature and rejected):
+                raise
+            self.send_temperature = False
+            return self._openai_request(messages, tools, on_token, temperature)
+
+    def _openai_request(self, messages, tools, on_token, temperature) -> Reply:
         body: dict = {"model": self.model, "messages": messages}
-        if self.base_url not in (OPENAI, CLAUDE, GEMINI):
+        if self.send_temperature:
             body["temperature"] = temperature
+        if self.base_url == DEEPSEEK:  # thinking mode would need every earlier reasoning replayed with tools
+            body["thinking"] = {"type": "disabled"}
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -172,6 +243,8 @@ class ChatProvider:
         body["stream"] = True
         content, parts, usage = [], {}, {}
         with self.client.stream("POST", url, json=body) as r:
+            if r.is_error:
+                r.read()
             r.raise_for_status()
             for line in r.iter_lines():
                 if not line.startswith("data:"):

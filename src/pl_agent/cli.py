@@ -61,14 +61,14 @@ def _interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def _login(s: Settings, *, session: bool) -> bool:
+def _login(s: Settings, *, session: bool, provider: str | None = None) -> bool:
     from pl_agent.onboarding import login
 
     if not _interactive():
         print("Run 'pl-agent login' in an interactive terminal.", file=sys.stderr)
         return False
     try:
-        return login(s, _console(), session=session)
+        return login(s, _console(), session=session, provider=provider)
     except (KeyboardInterrupt, EOFError):
         print("\nSetup cancelled.")
         return False
@@ -78,7 +78,7 @@ def _login(s: Settings, *, session: bool) -> bool:
 
 
 def cmd_login(s: Settings, args) -> int:
-    return 0 if _login(s, session=False) else 1
+    return 0 if _login(s, session=False, provider=args.provider) else 1
 
 
 def cmd_logout(s: Settings, args) -> int:
@@ -620,7 +620,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base-url", help="override the API base URL for this run")
     sub = p.add_subparsers(dest="cmd")
 
-    sub.add_parser("login", help="connect or switch your AI provider")
+    lg = sub.add_parser("login", help="connect or switch your AI provider")
+    lg.add_argument("provider", nargs="?", help="skip the menu, for example: pl-agent login groq")
     sub.add_parser("logout", help="remove saved AI provider keys and settings")
 
     c = sub.add_parser("chat", help="interactive chat (default)")

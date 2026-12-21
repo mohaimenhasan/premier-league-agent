@@ -1,8 +1,19 @@
 import json
 
 import httpx
+import pytest
 
-from pl_agent.providers import GEMINI, ChatProvider, Reply, ToolCall, _fallback, _to_ollama, is_ollama
+from pl_agent.providers import (
+    GEMINI,
+    ChatProvider,
+    ProviderError,
+    Reply,
+    ToolCall,
+    _fallback,
+    _to_ollama,
+    azure_endpoint,
+    is_ollama,
+)
 
 
 def provider_with(handler, base_url):
@@ -11,9 +22,103 @@ def provider_with(handler, base_url):
     return p
 
 
+def test_model_list_can_be_a_bare_array_or_use_names():
+    def handler(req):
+        return httpx.Response(200, json=[{"id": "a/one"}, {"name": "models/two"}])
+
+    assert provider_with(handler, "https://api.example.com/v1").available_models() == ["a/one", "two"]
+
+
 def test_detects_ollama():
     assert is_ollama("http://localhost:11434/v1")
     assert not is_ollama("https://api.openai.com/v1")
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("https://my-res.openai.azure.com/", ("https://my-res.openai.azure.com/openai/v1", "")),
+        (
+            "https://My-Res.services.ai.azure.com/openai/v1/",
+            ("https://my-res.services.ai.azure.com/openai/v1", ""),
+        ),
+        (
+            "https://my-res.openai.azure.com/openai/deployments/fine%20tuned/chat/completions?api-version=2025-01-01",
+            ("https://my-res.openai.azure.com/openai/v1", "fine tuned"),
+        ),
+        ("http://my-res.openai.azure.com", None),
+        ("my-res", None),
+        ("https://my-res.openai.azure.com.evil.example/openai/v1", None),
+        ("https://my-res.openai.azure.com@evil.example/", None),
+        ("https://api.openai.com/v1", None),
+    ],
+)
+def test_azure_endpoint_accepts_what_users_copy_and_nothing_else(text, expected):
+    assert azure_endpoint(text) == expected
+
+
+def test_azure_uses_v1_path_without_temperature_and_never_ollama_protocol():
+    seen = {}
+
+    def handler(req):
+        seen.update(url=str(req.url), body=json.loads(req.content), auth=req.headers["authorization"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    p = provider_with(handler, "https://ollama-lab.openai.azure.com")
+    assert p.azure and not p.native and not is_ollama(p.base_url)
+    assert p.chat([{"role": "user", "content": "x"}]).content == "ok"
+    assert seen["url"] == "https://ollama-lab.openai.azure.com/openai/v1/chat/completions"
+    assert seen["body"]["model"] == "m" and "temperature" not in seen["body"]
+    assert seen["auth"] == "Bearer key"
+    assert p.ping() == "ok (deployment m answered)"
+
+
+def test_endpoint_that_rejects_temperature_is_retried_once_without_it():
+    bodies = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        bodies.append(body)
+        if "temperature" in body:
+            error = {"error": {"message": "Unsupported value: 'temperature' does not support 0.2."}}
+            return httpx.Response(400, json=error)
+        if body.get("stream"):
+            chunk = {"choices": [{"delta": {"content": "hi"}}]}
+            return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "hi"}}]})
+
+    p = provider_with(handler, "https://gateway.example.com/v1")
+    assert p.chat([{"role": "user", "content": "x"}], on_token=lambda t: None).content == "hi"
+    assert p.chat([{"role": "user", "content": "x"}]).content == "hi"
+    assert ["temperature" in b for b in bodies] == [True, False, False]
+
+
+def test_deepseek_runs_with_thinking_off_and_other_hosts_are_untouched():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    tools = [{"type": "function", "function": {"name": "t", "parameters": {}}}]
+    deepseek = provider_with(handler, "https://api.deepseek.com/")
+    deepseek.chat([{"role": "user", "content": "x"}], tools=tools)
+    provider_with(handler, "https://gateway.example.com/v1").chat([{"role": "user", "content": "x"}])
+    assert bodies[0]["thinking"] == {"type": "disabled"} and bodies[0]["tool_choice"] == "auto"
+    assert "thinking" not in bodies[1]
+
+
+def test_other_bad_requests_are_not_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(400, json={"error": {"message": "context too long"}})
+
+    p = provider_with(handler, "https://gateway.example.com/v1")
+    with pytest.raises(ProviderError, match="context too long"):
+        p.chat([{"role": "user", "content": "x"}])
+    assert len(calls) == 1
 
 
 def test_openai_tool_calls_are_parsed():

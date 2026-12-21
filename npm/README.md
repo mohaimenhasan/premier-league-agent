@@ -8,7 +8,7 @@ npx premier-league-agent ask "Who should I captain?"
 npm install -g premier-league-agent      # then: pl-agent
 ```
 
-On first run, choose **OpenAI**, **Claude**, **Gemini**, or **Ollama**. For cloud AI, follow the link to create an API key and paste it at the hidden prompt. The key goes in your computer's password store, not in chat. API usage may cost extra. Local Ollama needs no key. Use `/login` in chat to switch providers, or `pl-agent logout` to remove saved keys.
+On first run, choose your AI from the menu: OpenAI, Claude, Gemini, Azure OpenAI, OpenRouter, Groq, Ollama (local, free) and more, or **Other address** for any OpenAI-compatible service. For cloud AI, follow the link to create an API key and paste it at the hidden prompt. The key goes in your computer's password store, not in chat. API usage may cost extra. Local Ollama needs no key. Use `/login` in chat to switch providers (or `pl-agent login groq` to jump to one), or `pl-agent logout` to remove saved keys.
 
 For questions about your own squad, enter your FPL team ID or paste your Points page URL when prompted. The ID is the number after `/entry/`. Chat remembers it until you exit or type `/reset`. To save it across sessions (no password):
 
