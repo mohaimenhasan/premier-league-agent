@@ -84,6 +84,39 @@ def _solver(time_limit: float):
     raise RuntimeError("no MILP solver available: pip install highspy")
 
 
+def best_xi(
+    squad: list[int], position: dict[int, int], points: dict[int, float]
+) -> tuple[list[int], list[int], int, float]:
+    """Best legal XI for one gameweek from a 15-man squad (1 GK, >=3 DEF, >=2 MID, >=1 FWD).
+
+    Greedy is optimal here: fill each position's minimum with its best players, then take the best
+    remaining outfielders under the per-position maximum. Returns (xi, bench in order [GK first],
+    captain, points incl. captain).
+    """
+    by = {
+        e: sorted((p for p in squad if position[p] == e), key=lambda p: -points.get(p, 0.0))
+        for e in (1, 2, 3, 4)
+    }
+    xi = by[1][:1] + by[2][: XI_MIN[2]] + by[3][: XI_MIN[3]] + by[4][: XI_MIN[4]]
+    rest = sorted(
+        (p for e in (2, 3, 4) for p in by[e][XI_MIN[e] :]),
+        key=lambda p: -points.get(p, 0.0),
+    )
+    count = {e: sum(1 for p in xi if position[p] == e) for e in (2, 3, 4)}
+    for p in rest:
+        if len(xi) == 11:
+            break
+        if count[position[p]] < XI_MAX[position[p]]:
+            xi.append(p)
+            count[position[p]] += 1
+    bench = by[1][1:] + sorted(
+        (p for p in squad if p not in xi and position[p] != 1), key=lambda p: -points.get(p, 0.0)
+    )
+    captain = max(xi, key=lambda p: points.get(p, 0.0)) if xi else 0
+    total = sum(points.get(p, 0.0) for p in xi) + points.get(captain, 0.0)
+    return xi, bench, captain, round(total, 2)
+
+
 def optimise(
     players: dict[int, dict],
     xp: dict[int, dict[int, float]],
@@ -108,6 +141,13 @@ def optimise(
         ]
         cands.sort(key=lambda pid: sum(xp.get(pid, {}).values()), reverse=True)
         pool.update(cands[: opts.pool_per_position])
+        # best value and cheapest options too, so a budget squad is always possible
+        playing = [pid for pid in cands if sum(xp.get(pid, {}).values()) > 0] or cands
+        by_value = sorted(
+            playing, key=lambda pid: sum(xp.get(pid, {}).values()) / players[pid]["now_cost"], reverse=True
+        )
+        pool.update(by_value[: opts.pool_per_position // 2])
+        pool.update(sorted(playing, key=lambda pid: players[pid]["now_cost"])[: POS_COUNT[et] + 3])
     P = sorted(pool)
     cost = {p: players[p]["now_cost"] for p in P}
     sell_price = {p: selling.get(p, cost[p]) for p in P}
@@ -187,10 +227,12 @@ def optimise(
         status = pulp.LpStatus[m.status]
     else:
         status = getattr(getattr(res, "status", None), "name", str(res))
-    if status not in ("Optimal",) and pulp.value(m.objective) is None:
+    if status not in ("Optimal", "TimeLimit", "Not Solved") or pulp.value(m.objective) is None:
         return Plan(status, [], 0.0)
 
     val = lambda v: round(v.value() or 0)  # noqa: E731
+    if not any(val(xi[(p, 0)]) for p in P):  # time limit hit before any feasible solution
+        return Plan(status, [], 0.0)
     plans = []
     for g in G:
         xi_ids = [p for p in P if val(xi[(p, g)])]

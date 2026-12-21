@@ -1,0 +1,530 @@
+"""Command line interface: ``pl-agent`` (alias ``premier-league-agent``)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from pl_agent import __version__
+from pl_agent.config import Settings
+
+CONFIG_TEMPLATE = """# premier-league-agent config. Environment variables PL_AGENT_<NAME> override these.
+
+# Any OpenAI-compatible chat API. Default: local Ollama.
+base_url = "{base_url}"
+model = "{model}"
+api_key = "{api_key}"
+
+# Optional stronger model that reviews answers whose numbers can't be matched to live data.
+# Example (Ollama cloud): escalate_model = "gpt-oss:120b-cloud"
+escalate_model = "{escalate_model}"
+escalate_base_url = "{escalate_base_url}"
+escalate_api_key = "{escalate_api_key}"
+
+max_steps = {max_steps}
+num_ctx = {num_ctx}
+"""
+
+HELP_CHAT = """Ask anything about the Premier League or FPL. Examples:
+  who should I captain this week?
+  best midfielders under 7m for the next 5 gameweeks
+  plan transfers for team 1234567
+  Arsenal's next 3 fixtures   |   league table   |   live scores   |   who's injured at Chelsea?
+Commands: /reset (forget the conversation)  /tools  /model  /help  /exit"""
+
+
+def _utf8() -> None:
+    for stream in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
+
+def _data(s: Settings):
+    from pl_agent.http import HttpCache
+    from pl_agent.sources import Data
+
+    return Data(HttpCache(s.cache_dir))
+
+
+def _console():
+    from rich.console import Console
+
+    return Console(highlight=False)
+
+
+# --------------------------------------------------------------------------- chat / ask
+
+
+class Printer:
+    """Turns agent events into terminal output (spinner, tool lines, streamed text)."""
+
+    def __init__(self, console, verbose: bool = False):
+        self.c = console
+        self.verbose = verbose
+        self.status = None
+        self.streamed = False
+
+    def _spin(self, text: str) -> None:
+        self._stop()
+        self.status = self.c.status(text, spinner="dots")
+        self.status.start()
+
+    def _stop(self) -> None:
+        if self.status:
+            self.status.stop()
+            self.status = None
+
+    def __call__(self, kind: str, p: dict) -> None:
+        if kind == "route" and self.verbose:
+            self.c.print(f"[dim]skills: {', '.join(p['skills'])}[/]")
+        elif kind == "thinking":
+            self._spin("thinking..." if p["step"] == 1 else "reading the data...")
+        elif kind == "tool_start":
+            self._stop()
+            args = ", ".join(f"{k}={v!r}" for k, v in p["args"].items())
+            self.c.print(f"[dim]  > {p['name']}({args})[/]")
+        elif kind == "tool_end":
+            if not p["ok"]:
+                self.c.print(f"[yellow]    {p['preview'][:160]}[/]")
+            elif self.verbose:
+                self.c.print(f"[dim]    {p['chars']} chars[/]")
+        elif kind == "token":
+            if not self.streamed:
+                self._stop()
+                self.streamed = True
+                self.c.print("[bold blue]agent>[/] ", end="")
+            self.c.print(p["text"], end="", markup=False, highlight=False)
+        elif kind == "stream_end":
+            if self.streamed:
+                self.c.print()
+        elif kind == "review":
+            self._spin(f"double-checking numbers with {p['model']}...")
+        elif kind == "error":
+            self._stop()
+            self.c.print(f"[red]{p['message']}[/]")
+
+    def done(self) -> None:
+        self._stop()
+
+
+def _render(console, answer, streamed: bool) -> None:
+    from rich.markdown import Markdown
+
+    if streamed and not answer.reviewed_by:
+        if answer.unsupported_numbers:
+            console.print(
+                f"[yellow]Note: couldn't match {', '.join(answer.unsupported_numbers[:6])} to live data.[/]"
+            )
+        return
+    if answer.reviewed_by:
+        console.print(f"[dim](checked and revised by {answer.reviewed_by})[/]")
+    console.print(Markdown(answer.text))
+
+
+def cmd_chat(s: Settings, args) -> int:
+    from pl_agent.agent import Agent
+    from pl_agent.providers import ProviderError
+
+    c = _console()
+    printer = Printer(c, args.verbose)
+    agent = Agent(s, _data(s), on_event=printer)
+    c.print(f"[bold]Premier League Agent[/] {__version__}  [dim]model: {s.model} @ {s.base_url}[/]")
+    c.print(f"[dim]{HELP_CHAT}[/]\n")
+    while True:
+        try:
+            q = c.input("[bold green]you>[/] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            c.print()
+            return 0
+        if not q:
+            continue
+        if q in ("/exit", "/quit", "exit", "quit"):
+            return 0
+        if q == "/reset":
+            agent.reset()
+            c.print("[dim]conversation cleared[/]")
+            continue
+        if q == "/help":
+            c.print(HELP_CHAT)
+            continue
+        if q == "/tools":
+            _print_tools(c)
+            continue
+        if q == "/model":
+            c.print(
+                f"{s.model} @ {s.base_url}" + (f"; reviewer {s.escalate_model}" if s.escalate_model else "")
+            )
+            continue
+        printer.streamed = False
+        try:
+            answer = agent.ask(q, stream=not args.no_stream)
+        except ProviderError as e:
+            printer.done()
+            c.print(f"[red]Model error:[/] {e}\n[dim]Run `pl-agent doctor` to check your setup.[/]")
+            continue
+        except KeyboardInterrupt:
+            printer.done()
+            c.print("[dim]interrupted[/]")
+            continue
+        printer.done()
+        if not printer.streamed:
+            c.print("[bold blue]agent>[/]")
+        _render(c, answer, printer.streamed)
+        c.print()
+
+
+def cmd_ask(s: Settings, args) -> int:
+    from pl_agent.agent import Agent
+    from pl_agent.providers import ProviderError
+
+    question = " ".join(args.question)
+    if args.json:
+        agent = Agent(s, _data(s))
+        try:
+            a = agent.ask(question)
+        except ProviderError as e:
+            print(json.dumps({"error": str(e)}))
+            return 2
+        print(
+            json.dumps(
+                {
+                    "answer": a.text,
+                    "tools": a.tools_used,
+                    "unsupported_numbers": a.unsupported_numbers,
+                    "reviewed_by": a.reviewed_by,
+                    "steps": a.steps,
+                    "skills": a.skills,
+                },
+                ensure_ascii=False,
+                indent=1,
+            )
+        )
+        return 0
+    c = _console()
+    printer = Printer(c, args.verbose)
+    agent = Agent(s, _data(s), on_event=printer)
+    try:
+        a = agent.ask(question, stream=args.stream)
+    except ProviderError as e:
+        printer.done()
+        c.print(f"[red]Model error:[/] {e}\n[dim]Run `pl-agent doctor` to check your setup.[/]")
+        return 2
+    printer.done()
+    _render(c, a, printer.streamed)
+    return 0
+
+
+# --------------------------------------------------------------------------- tools
+
+
+def _print_tools(c) -> None:
+    from rich.table import Table
+
+    from pl_agent.tools import REGISTRY
+
+    t = Table("tool", "skill", "arguments", "what it does", show_lines=False, box=None, pad_edge=False)
+    for tool in REGISTRY.values():
+        params = ", ".join(k + ("*" if k in tool.required else "") for k in tool.params)
+        t.add_row(f"[bold]{tool.name}[/]", tool.skill, params, tool.description.split(". ")[0])
+    c.print(t)
+    c.print("[dim]* required. Run one with: pl-agent tool NAME key=value ...[/]")
+
+
+def _parse_kv(pairs: list[str]) -> dict:
+    out = {}
+    for p in pairs:
+        if "=" not in p:
+            raise SystemExit(f"expected key=value, got {p!r}")
+        k, v = p.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def cmd_tool(s: Settings, args) -> int:
+    from pl_agent.tools import REGISTRY, Ctx, run_tool
+
+    if args.name not in REGISTRY:
+        print(f"unknown tool {args.name!r}. Run `pl-agent tools`.", file=sys.stderr)
+        return 2
+    params = json.loads(args.json_args) if args.json_args else _parse_kv(args.params)
+    out = run_tool(Ctx(_data(s)), args.name, params)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 1 if "error" in out else 0
+
+
+def cmd_tools(s: Settings, args) -> int:
+    if args.json:
+        from pl_agent.tools import REGISTRY
+
+        print(json.dumps([t.schema() for t in REGISTRY.values()], indent=1))
+    else:
+        _print_tools(_console())
+    return 0
+
+
+def cmd_mcp(s: Settings, args) -> int:
+    from pl_agent.mcp_server import serve
+    from pl_agent.tools import Ctx
+
+    serve(Ctx(_data(s)))
+    return 0
+
+
+# --------------------------------------------------------------------------- check
+
+
+def cmd_check(s: Settings, args) -> int:
+    from pl_agent import checker as ck
+
+    d = _data(s)
+    if args.no_cache:
+        import tempfile
+
+        from pl_agent.http import HttpCache
+        from pl_agent.sources import Data
+
+        d = Data(HttpCache(Path(tempfile.mkdtemp(prefix="pl-agent-check-"))))
+    results = ck.Checker(d, quick=args.quick).run()
+    changes, since = None, None
+    folder = Path(args.snapshot_dir) if args.snapshot_dir else s.cache_dir / "snapshots"
+    if args.snapshot or args.diff:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        snap = ck.snapshot(d)
+        prev = ck.latest_snapshot(folder, today) if folder.exists() else None
+        if prev:
+            since, old = prev
+            changes = ck.diff(old, snap)
+        if args.snapshot:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{today}.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+    report = ck.report_markdown(results, changes, since)
+    if args.report:
+        Path(args.report).write_text(report, encoding="utf-8")
+    if args.json:
+        print(ck.results_json(results, changes))
+    else:
+        c = _console()
+        for r in results:
+            mark = (
+                "[green]ok  [/]" if r.ok else ("[red]FAIL[/]" if r.severity == "error" else "[yellow]warn[/]")
+            )
+            c.print(f"{mark} {r.name:<24} [dim]{r.seconds:>5.1f}s[/] {r.detail}")
+        if changes is not None:
+            c.print(
+                f"\n[bold]Changes since {since}:[/] "
+                + (", ".join(f"{len(v)} {k.replace('_', ' ')}" for k, v in changes.items()) or "none")
+            )
+        elif args.snapshot or args.diff:
+            c.print("\n[dim]No earlier snapshot to diff against yet.[/]")
+    failed = [r for r in results if not r.ok and (r.severity == "error" or args.strict)]
+    return 1 if failed else 0
+
+
+# --------------------------------------------------------------------------- doctor / config
+
+
+def cmd_doctor(s: Settings, args) -> int:
+    from pl_agent.providers import ChatProvider
+
+    c = _console()
+    ok_all = True
+
+    def line(ok: bool, label: str, detail: str) -> None:
+        nonlocal ok_all
+        ok_all &= ok
+        c.print(f"{'[green]ok  [/]' if ok else '[red]FAIL[/]'} {label:<22} {detail}")
+
+    c.print(f"premier-league-agent {__version__}, Python {sys.version.split()[0]}")
+    c.print(
+        f"[dim]config: {s.config_path} ({'found' if s.config_path.exists() else 'not created; using defaults'})[/]"
+    )
+    d = _data(s)
+    try:
+        nxt = d.next_event()
+        line(True, "FPL API", f"season {d.season_label()}, next GW {nxt['id'] if nxt else '-'}")
+    except Exception as e:
+        line(False, "FPL API", str(e))
+    try:
+        rows = d.pulse.standings(d.season()).data["tables"][0]["entries"]
+        line(len(rows) == 20, "premierleague.com API", f"table has {len(rows)} teams")
+    except Exception as e:
+        line(False, "premierleague.com API", str(e))
+    try:
+        import pulp
+
+        from pl_agent.optimizer import _solver
+
+        _solver(5)
+        line(True, "MILP solver", f"PuLP {pulp.__version__}")
+    except Exception as e:
+        line(False, "MILP solver", str(e))
+    for label, url, model, key in (
+        ("model", s.base_url, s.model, s.api_key),
+        (
+            "reviewer model",
+            s.escalate_base_url or s.base_url,
+            s.escalate_model,
+            s.escalate_api_key or s.api_key,
+        ),
+    ):
+        if not model:
+            c.print(f"[dim]--   {label:<22} not configured (optional)[/]")
+            continue
+        try:
+            line(True, label, f"{model} @ {url}: " + ChatProvider(url, model, key, 15).ping())
+        except Exception as e:
+            line(False, label, f"{model} @ {url}: {type(e).__name__}: {e}")
+    if args.live:
+        from pl_agent.providers import ChatProvider as P
+
+        p = P(s.base_url, s.model, s.api_key, s.request_timeout, s.num_ctx)
+        import time
+
+        t = time.monotonic()
+        try:
+            r = p.chat([{"role": "user", "content": "Reply with just: ok"}])
+            line(True, "model reply", f"{r.content[:40]!r} in {time.monotonic() - t:.1f}s")
+        except Exception as e:
+            line(False, "model reply", str(e))
+    return 0 if ok_all else 1
+
+
+def cmd_config(s: Settings, args) -> int:
+    if args.action == "path":
+        print(s.config_path)
+        return 0
+    if args.action == "init":
+        if s.config_path.exists() and not args.force:
+            print(f"{s.config_path} already exists (use --force to overwrite)")
+            return 1
+        s.config_path.parent.mkdir(parents=True, exist_ok=True)
+        vals = {
+            k: getattr(s, k)
+            for k in (
+                "base_url",
+                "model",
+                "api_key",
+                "escalate_model",
+                "escalate_base_url",
+                "escalate_api_key",
+                "max_steps",
+                "num_ctx",
+            )
+        }
+        s.config_path.write_text(CONFIG_TEMPLATE.format(**vals), encoding="utf-8")
+        print(f"wrote {s.config_path}")
+        return 0
+    if args.action == "set":
+        if len(args.values) != 2:
+            raise SystemExit("usage: pl-agent config set KEY VALUE")
+        key, value = args.values
+        if key not in Settings.__dataclass_fields__:
+            raise SystemExit(f"unknown setting {key!r}")
+        lines = s.config_path.read_text(encoding="utf-8").splitlines() if s.config_path.exists() else []
+        rendered = value if value.isdigit() else json.dumps(value)
+        new = f"{key} = {rendered}"
+        for i, ln in enumerate(lines):
+            if ln.split("=", 1)[0].strip() == key:
+                lines[i] = new
+                break
+        else:
+            lines.append(new)
+        s.config_path.parent.mkdir(parents=True, exist_ok=True)
+        s.config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(new)
+        return 0
+    shown = {k: str(getattr(s, k)) for k in Settings.__dataclass_fields__}
+    for k in ("api_key", "escalate_api_key"):
+        if shown[k] and shown[k] not in ("ollama", ""):
+            shown[k] = shown[k][:4] + "..."
+    print(json.dumps(shown, indent=1))
+    return 0
+
+
+# --------------------------------------------------------------------------- main
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="pl-agent", description="An AI agent for everything Premier League and FPL, on live data."
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("--model", help="override the model for this run")
+    p.add_argument("--base-url", help="override the API base URL for this run")
+    sub = p.add_subparsers(dest="cmd")
+
+    c = sub.add_parser("chat", help="interactive chat (default)")
+    c.add_argument("--no-stream", action="store_true")
+    c.add_argument("-v", "--verbose", action="store_true")
+
+    a = sub.add_parser("ask", help="ask one question and exit")
+    a.add_argument("question", nargs="+")
+    a.add_argument("--json", action="store_true", help="machine-readable output")
+    a.add_argument("--stream", action="store_true")
+    a.add_argument("-v", "--verbose", action="store_true")
+
+    t = sub.add_parser("tool", help="run one data tool directly (no model), prints JSON")
+    t.add_argument("name")
+    t.add_argument("params", nargs="*", help="key=value arguments")
+    t.add_argument("--json-args", help="arguments as a JSON object")
+
+    ts = sub.add_parser("tools", help="list the data tools")
+    ts.add_argument("--json", action="store_true")
+
+    sub.add_parser("mcp", help="run as an MCP server over stdio (for Claude Desktop, VS Code, Cursor...)")
+
+    ck = sub.add_parser("check", help="verify live data accuracy and consistency")
+    ck.add_argument("--quick", action="store_true", help="skip the slower checks")
+    ck.add_argument(
+        "--snapshot", action="store_true", help="save today's snapshot and diff against the last one"
+    )
+    ck.add_argument("--diff", action="store_true", help="diff against the last snapshot without saving")
+    ck.add_argument("--snapshot-dir", help="where snapshots live (default: cache dir/snapshots)")
+    ck.add_argument("--report", help="write a markdown report to this file")
+    ck.add_argument("--json", action="store_true")
+    ck.add_argument("--strict", action="store_true", help="fail on warnings too")
+    ck.add_argument("--no-cache", action="store_true", help="fetch everything fresh")
+
+    dr = sub.add_parser("doctor", help="check APIs, solver and model connectivity")
+    dr.add_argument("--live", action="store_true", help="also send a tiny prompt to the model")
+
+    cf = sub.add_parser("config", help="show or edit settings")
+    cf.add_argument("action", nargs="?", default="show", choices=["show", "path", "init", "set"])
+    cf.add_argument("values", nargs="*")
+    cf.add_argument("--force", action="store_true")
+    return p
+
+
+COMMANDS = {
+    "chat": cmd_chat,
+    "ask": cmd_ask,
+    "tool": cmd_tool,
+    "tools": cmd_tools,
+    "mcp": cmd_mcp,
+    "check": cmd_check,
+    "doctor": cmd_doctor,
+    "config": cmd_config,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    _utf8()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    s = Settings.load()
+    if args.model:
+        s.model = args.model
+    if args.base_url:
+        s.base_url = args.base_url
+    if not args.cmd:
+        args = parser.parse_args([*(argv or sys.argv[1:]), "chat"])
+    return COMMANDS[args.cmd](s, args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

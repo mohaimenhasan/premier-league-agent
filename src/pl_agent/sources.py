@@ -97,6 +97,18 @@ class PulseClient:
             q += f"&team={team}"
         return self._get(q, TTL_LIVE)
 
+    def all_matches(self, season: int, ttl: float = TTL_FIXTURES) -> list[dict]:
+        """Every match of a season (follows the cursor pagination)."""
+        base = f"v2/matches?competition={PL_COMPETITION}&season={season}&_limit=100"
+        out, cursor = [], None
+        for _ in range(10):
+            page = self._get(base + (f"&_next={cursor}" if cursor else ""), ttl).data
+            out.extend(page.get("data", []))
+            cursor = (page.get("pagination") or {}).get("_next")
+            if not cursor:
+                break
+        return out
+
     def match(self, match_id: int | str) -> Fetched:
         return self._get(f"v2/matches/{match_id}", TTL_LIVE)
 

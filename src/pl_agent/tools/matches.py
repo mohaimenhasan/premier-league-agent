@@ -17,7 +17,30 @@ def _ko(s: str | None) -> str | None:
     return dt.strftime("%a %d %b %Y %H:%M UTC")
 
 
-def _fixture_row(f: dict, teams: dict) -> dict:
+def _fixture_row(f: dict, teams: dict, team_id: int | None = None) -> dict:
+    if team_id:
+        home = f["team_h"] == team_id
+        opp = teams[f["team_a"] if home else f["team_h"]]["name"]
+        row = {
+            "gameweek": f.get("event"),
+            "kickoff": _ko(f.get("kickoff_time")) or "TBC (postponed or unscheduled)",
+            "match": f"{teams[team_id]['name']} vs {opp} ({'home' if home else 'away'})",
+            "opponent": opp,
+            "venue": "home" if home else "away",
+        }
+        if f.get("started"):
+            gf, ga = (f.get("team_h_score"), f.get("team_a_score"))
+            if not home:
+                gf, ga = ga, gf
+            row["score"] = f"{gf}-{ga} ({teams[team_id]['short_name']} first)"
+            if gf is not None and ga is not None:
+                row["result"] = "W" if gf > ga else "D" if gf == ga else "L"
+            row["status"] = (
+                "FT" if f.get("finished") or f.get("finished_provisional") else f"live {f.get('minutes')}'"
+            )
+        else:
+            row["difficulty"] = f["team_h_difficulty"] if home else f["team_a_difficulty"]
+        return row
     row = {
         "gameweek": f.get("event"),
         "kickoff": _ko(f.get("kickoff_time")) or "TBC (postponed or unscheduled)",
@@ -32,7 +55,8 @@ def _fixture_row(f: dict, teams: dict) -> dict:
             else ("FT (provisional)" if f.get("finished_provisional") else f"live {f.get('minutes')}'")
         )
     else:
-        row["difficulty_home_away"] = f"{f['team_h_difficulty']}/{f['team_a_difficulty']}"
+        row["home_difficulty"] = f["team_h_difficulty"]
+        row["away_difficulty"] = f["team_a_difficulty"]
     return row
 
 
@@ -78,11 +102,10 @@ def fixtures(
         fx = [f for f in fx if f.get("event") == (ev["id"] if ev else None)]
         gameweek = ev["id"] if ev else None
     fx = sorted(fx, key=lambda f: (f.get("kickoff_time") is None, f.get("kickoff_time") or ""))
-    return {
-        "gameweek": gameweek,
-        "fixtures": [_fixture_row(f, teams) for f in fx],
-        "note": "difficulty_home_away is FPL's fixture difficulty rating (1 easy - 5 hard)",
-    }
+    out = {"gameweek": gameweek} if gameweek else {"team": teams[tid]["name"]} if tid else {}
+    out["fixtures"] = [_fixture_row(f, teams, tid) for f in fx]
+    out["note"] = "difficulty ratings are FPL's (1 easy - 5 hard)"
+    return out
 
 
 @tool(

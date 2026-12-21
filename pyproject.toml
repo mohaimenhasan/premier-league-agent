@@ -24,7 +24,7 @@ dependencies = [
   "rapidfuzz>=3.9",
   "pulp>=2.8",
   "highspy>=1.7",
-  "mcp>=1.2",
+  "tomli>=2; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]

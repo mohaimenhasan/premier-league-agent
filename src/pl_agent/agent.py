@@ -1,0 +1,233 @@
+"""The agent loop.
+
+One model, a small set of tools, a hard step limit (the pattern recommended in
+OpenAI's "A practical guide to building agents"), plus a cheap guardrail that
+checks every number in the answer against the tool results. If numbers can't
+be traced to data, an optional stronger model reviews and fixes the draft
+(a light version of the draft -> critique -> revise idea behind HydraFusion);
+without one, the answer gets a warning note instead of being silently wrong.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from pl_agent.config import Settings
+from pl_agent.http import HttpCache
+from pl_agent.prompts import system_prompt
+from pl_agent.providers import ChatProvider, ProviderError, Reply
+from pl_agent.router import route
+from pl_agent.sources import Data
+from pl_agent.tools import REGISTRY, SKILLS, Ctx, run_tool
+
+Event = Callable[[str, dict], None]
+
+
+@dataclass
+class Answer:
+    text: str
+    tools_used: list[dict] = field(default_factory=list)
+    unsupported_numbers: list[str] = field(default_factory=list)
+    reviewed_by: str = ""
+    steps: int = 0
+    skills: list[str] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- tool output trimming
+
+
+def compact(result: dict, limit: int) -> str:
+    """JSON for the model, shortened by trimming the longest lists first (never cutting mid-value)."""
+    text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    if len(text) <= limit:
+        return text
+    data = json.loads(text)
+
+    def lists(node, path=()):
+        if isinstance(node, list):
+            yield path, node
+            for i, v in enumerate(node):
+                yield from lists(v, (*path, i))
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                yield from lists(v, (*path, k))
+
+    for _ in range(200):
+        cands = [(len(json.dumps(lst)), lst) for _, lst in lists(data) if len(lst) > 3]
+        if not cands:
+            break
+        _, longest = max(cands, key=lambda c: c[0])
+        del longest[max(3, len(longest) * 2 // 3) :]
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        if len(text) <= limit:
+            return text[:-1] + ',"note":"list shortened to fit; ask for fewer/more specific results"}'
+    return text[:limit] + "...(truncated)"
+
+
+# --------------------------------------------------------------------------- number verification
+
+_NUM = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?")
+_SKIP = [
+    re.compile(r"\b\d{1,2}:\d{2}\b"),  # times
+    re.compile(r"\b(19|20)\d{2}(/\d{2,4})?\b"),  # years, seasons
+    re.compile(r"\b(?:GW|gameweek|week|matchweek|MW)\s*\d+\b", re.I),
+    re.compile(r"\b\d+\s*(?:st|nd|rd|th)\b"),  # ordinals
+    re.compile(r"\b(?:top|last|next|first)\s+\d+\b", re.I),
+    re.compile(r"\b\d+\s*(?:gameweeks|games|matches|weeks|days|hours|mins|minutes)\b", re.I),
+    re.compile(r"\b\d-\d-\d(?:-\d)?\b"),  # formations
+    re.compile(r"\[\d+\]"),
+    re.compile(r"(?:/\s*|per\s*|p)90\b", re.I),  # "xG/90", "per 90"
+]
+
+
+def numbers_in(text: str) -> set[float]:
+    return {float(m) for m in _NUM.findall(text or "")}
+
+
+def _checkable(answer: str) -> list[str]:
+    text = answer
+    for rx in _SKIP:
+        text = rx.sub(" ", text)
+    found = []
+    for raw in _NUM.findall(text):
+        v = float(raw)
+        if "." in raw or abs(v) > 10:
+            found.append(raw)
+    return found
+
+
+def unsupported_numbers(answer: str, evidence: str) -> list[str]:
+    """Numbers in the answer that appear nowhere in the evidence (tool results + question), allowing rounding."""
+    known = numbers_in(evidence)
+    bad = []
+    for raw in _checkable(answer):
+        v = float(raw)
+        decimals = len(raw.split(".")[1]) if "." in raw else 0
+        tol = 0.5 * 10**-decimals + 1e-9
+        if not any(abs(v - k) <= tol or abs(abs(v) - abs(k)) <= tol for k in known):
+            bad.append(raw.lstrip("+"))
+    return list(dict.fromkeys(bad))
+
+
+# --------------------------------------------------------------------------- agent
+
+FINAL_NUDGE = "Stop calling tools. Answer the user's question now using only the tool results above."
+REVIEW = """You check answers written by a smaller model. Below are the user's question, the raw tool results \
+(the only trustworthy data) and the draft answer. These numbers in the draft were not found in the data: {bad}.
+Rewrite the answer so every fact and number comes from the tool results (simple sums or differences of them are fine). \
+Keep it short and keep the useful advice. Output only the final answer."""
+
+
+class Agent:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        data: Data | None = None,
+        provider: ChatProvider | None = None,
+        reviewer: ChatProvider | None = None,
+        on_event: Event | None = None,
+    ):
+        self.s = settings or Settings.load()
+        self.data = data or Data(HttpCache(self.s.cache_dir))
+        self.ctx = Ctx(self.data)
+        self.provider = provider or ChatProvider(
+            self.s.base_url, self.s.model, self.s.api_key, self.s.request_timeout, self.s.num_ctx
+        )
+        if reviewer is None and self.s.escalate_model:
+            reviewer = ChatProvider(
+                self.s.escalate_base_url or self.s.base_url,
+                self.s.escalate_model,
+                self.s.escalate_api_key or self.s.api_key,
+                self.s.request_timeout,
+                self.s.num_ctx,
+            )
+        self.reviewer = reviewer
+        self.on_event = on_event or (lambda kind, payload: None)
+        self.history: list[dict] = []  # final user/assistant turns only, to keep prompts small
+
+    def reset(self) -> None:
+        self.history.clear()
+
+    def tools_for(self, skills: list[str]) -> list[dict]:
+        return [t.schema() for t in REGISTRY.values() if t.skill in skills]
+
+    def ask(self, question: str, stream: bool = False) -> Answer:
+        last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
+        skills = route(question, last_user)
+        tools = self.tools_for(skills)
+        self.on_event("route", {"skills": skills, "tools": [t["function"]["name"] for t in tools]})
+        messages = [{"role": "system", "content": system_prompt(self.data)}, *self.history[-6:]]
+        messages.append({"role": "user", "content": question})
+        used: list[dict] = []
+        seen: dict[str, str] = {}
+        evidence = [question]
+        reply = Reply()
+        on_token = (lambda t: self.on_event("token", {"text": t})) if stream else None
+        steps = 0
+        for steps in range(1, self.s.max_steps + 1):
+            self.on_event("thinking", {"step": steps})
+            reply = self.provider.chat(messages, tools, on_token=on_token)
+            if not reply.tool_calls:
+                break
+            messages.append(reply.message())
+            for call in reply.tool_calls:
+                key = call.name + json.dumps(call.arguments, sort_keys=True)
+                self.on_event("tool_start", {"name": call.name, "args": call.arguments})
+                if key in seen:
+                    out = seen[key]
+                    ok = True
+                else:
+                    result = run_tool(self.ctx, call.name, call.arguments)
+                    ok = "error" not in result
+                    out = compact(result, self.s.max_tool_chars)
+                    seen[key] = out
+                    evidence.append(out)
+                used.append({"name": call.name, "args": call.arguments, "ok": ok})
+                self.on_event(
+                    "tool_end", {"name": call.name, "ok": ok, "chars": len(out), "preview": out[:200]}
+                )
+                messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": out})
+        else:
+            messages.append({"role": "user", "content": FINAL_NUDGE})
+            reply = self.provider.chat(messages, None, on_token=on_token)
+        text = reply.content.strip() or "Sorry, I couldn't produce an answer. Try rephrasing the question."
+        if stream:
+            self.on_event("stream_end", {})
+
+        answer = Answer(text, used, [], "", steps, skills)
+        self._verify(answer, question, "\n".join(evidence))
+        self.history += [{"role": "user", "content": question}, {"role": "assistant", "content": answer.text}]
+        return answer
+
+    def _verify(self, answer: Answer, question: str, evidence: str) -> None:
+        bad = unsupported_numbers(answer.text, evidence)
+        if bad and self.reviewer is not None:
+            self.on_event("review", {"model": self.reviewer.model, "numbers": bad})
+            prompt = [
+                {"role": "system", "content": REVIEW.format(bad=", ".join(bad))},
+                {
+                    "role": "user",
+                    "content": f"Question:\n{question}\n\nTool results:\n{evidence[:24000]}\n\nDraft answer:\n{answer.text}",
+                },
+            ]
+            try:
+                revised = self.reviewer.chat(prompt).content.strip()
+            except ProviderError as e:
+                self.on_event("error", {"message": f"review failed: {e}"})
+                revised = ""
+            if revised:
+                answer.text, answer.reviewed_by = revised, self.reviewer.model
+                bad = unsupported_numbers(revised, evidence)
+        answer.unsupported_numbers = bad
+        if bad:
+            answer.text += (
+                f"\n\n_Note: I couldn't match {', '.join(bad[:6])} to the live data I fetched. "
+                "Treat those figures with care._"
+            )
+
+
+def describe_skills() -> str:
+    return "\n".join(f"{k}: {v}" for k, v in SKILLS.items())

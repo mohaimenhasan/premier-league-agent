@@ -20,7 +20,7 @@ from pathlib import Path
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # pragma: no cover
-    tomllib = None
+    import tomli as tomllib
 
 
 def _default_home() -> Path:
@@ -43,6 +43,7 @@ class Settings:
     escalate_api_key: str = ""
     max_steps: int = 8
     max_tool_chars: int = 4000
+    num_ctx: int = 16384
     request_timeout: float = 900.0
     cache_dir: Path = field(default_factory=_default_cache)
     config_path: Path = field(default_factory=lambda: _default_home() / "config.toml")
@@ -52,7 +53,7 @@ class Settings:
         s = cls()
         cfg_path = Path(os.environ.get("PL_AGENT_CONFIG", s.config_path))
         s.config_path = cfg_path
-        if tomllib and cfg_path.exists():
+        if cfg_path.exists():
             with open(cfg_path, "rb") as f:
                 data = tomllib.load(f)
             s._apply(data)

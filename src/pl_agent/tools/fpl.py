@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 
 from pl_agent import optimizer as opt
@@ -81,7 +82,8 @@ def _row(ctx: Ctx, p: dict, model: pj.Model | None = None) -> dict:
     if model:
         x = model.xp.get(p["id"], {})
         r["xp_next"] = x.get("by_event", {}).get(model.events[0]) if model.events else None
-        r[f"xp_{len(model.events)}gw"] = x.get("total")
+        if len(model.events) > 1:
+            r[f"xp_{len(model.events)}gw"] = x.get("total")
     if p["status"] != "a":
         r["availability"] = _availability(p)
     return r
@@ -303,13 +305,15 @@ def compare_players(ctx: Ctx, players: str) -> dict:
 SORTS = {
     "xp": "projected points over the horizon",
     "xp_next": "projected points next gameweek",
-    "value": "projected points per £m over the horizon",
+    "value": "projected points above a 2-points-per-gameweek appearance baseline, per £m (VAPM-style: rewards "
+    "players who actually return, not just cheap starters)",
+    "points_per_million": "season points per £m",
     "form": "FPL form (average points over the last 30 days)",
     "total_points": "season points",
     "points_per_game": "points per game",
     "xgi_per_90": "expected goal involvements per 90 (min 450 minutes)",
     "ownership": "selected by %",
-    "differential": "projected points, only players owned by under 10%",
+    "differential": "rank-gain potential = projected points x (1 - ownership), only players owned by under 10%",
     "transfers_in": "transfers in this gameweek",
     "price_rise": "closest to a price rise (official FPL predictor)",
     "bonus": "season bonus points",
@@ -385,13 +389,14 @@ def best_players(
     keys = {
         "xp": xp,
         "xp_next": xpn,
-        "value": lambda p: xp(p) / _price(p),
+        "value": lambda p: (xp(p) - 2.0 * len(model.fixtures.get(p["team"], []))) / _price(p),
+        "points_per_million": lambda p: p["total_points"] / _price(p),
         "form": lambda p: float(p["form"]),
         "total_points": lambda p: p["total_points"],
         "points_per_game": lambda p: float(p["points_per_game"]),
         "xgi_per_90": lambda p: float(p["expected_goal_involvements_per_90"]),
         "ownership": lambda p: float(p["selected_by_percent"]),
-        "differential": xp,
+        "differential": lambda p: xp(p) * (1 - float(p["selected_by_percent"]) / 100),
         "transfers_in": lambda p: p["transfers_in_event"],
         "price_rise": lambda p: float(p.get("price_change_percent") or 0),
         "bonus": lambda p: p["bonus"],
@@ -409,7 +414,11 @@ def best_players(
     for p in ps[:limit]:
         r = _row(ctx, p, model)
         if sort_by == "value":
-            r["xp_per_m"] = round(xp(p) / _price(p), 2)
+            r["value_per_m"] = round(keys["value"](p), 2)
+        elif sort_by == "points_per_million":
+            r["points_per_m"] = round(keys[sort_by](p), 1)
+        elif sort_by == "differential":
+            r["rank_gain_score"] = round(keys[sort_by](p), 2)
         elif sort_by in (
             "xgi_per_90",
             "transfers_in",
@@ -776,12 +785,15 @@ def captain_picks(ctx: Ctx, team_id: int | None = None, limit: int = 5) -> dict:
     for pid in ranked[: max(1, min(limit, 10))]:
         r = _row(ctx, players[pid], model)
         fx = model.xp[pid]["fixtures"]
+        this = [f for f in fx if f["event"] == ev]
         r["fixtures"] = ", ".join(
-            f"{d.teams()[f['opponent']]['short_name']}{'(H)' if f['home'] else '(A)'}"
-            for f in fx
-            if f["event"] == ev
+            f"{d.teams()[f['opponent']]['short_name']}{'(H)' if f['home'] else '(A)'}" for f in this
         )
-        r["p_start"] = round(sum(f["p_start"] for f in fx if f["event"] == ev), 2)
+        r["p_start"] = round(min(1.0, sum(f["p_start"] for f in this)), 2)
+        xgi = sum(f["xg"] + f["xa"] for f in this)
+        r["chance_of_goal_or_assist"] = f"{round(100 * (1 - math.exp(-xgi)))}%"
+        if players[pid]["element_type"] in (1, 2) and this:
+            r["clean_sheet_chance"] = f"{round(100 * max(f['p_clean_sheet'] for f in this))}%"
         r["fpl_ep_next"] = float(players[pid]["ep_next"] or 0)
         rows.append(r)
     return {
@@ -914,3 +926,173 @@ def plan_transfers(
                 "gain": round(new - base, 2),
             }
     return result
+
+
+CHIP_NAMES = {"bboost": "Bench Boost", "3xc": "Triple Captain", "freehit": "Free Hit", "wildcard": "Wildcard"}
+# Rough community benchmarks for a "good" chip week (points gained vs not playing it).
+CHIP_BENCHMARK = {"bboost": 15.0, "3xc": 11.0, "freehit": 12.0, "wildcard": 15.0}
+
+
+def _chip_windows(ctx: Ctx, history: dict | None) -> dict[str, tuple[int, int]]:
+    """Chips still playable: name -> (first GW, last GW) of the current window not yet used."""
+    used = {(c["name"], c["event"]) for c in (history or {}).get("chips", [])}
+    nxt = ctx.data.next_event()
+    ev = nxt["id"] if nxt else 39
+    out: dict[str, tuple[int, int]] = {}
+    for c in sorted(ctx.data.bootstrap().get("chips", []), key=lambda c: c["start_event"]):
+        if c["stop_event"] < ev or c["name"] in out:
+            continue
+        if any(n == c["name"] and c["start_event"] <= e <= c["stop_event"] for n, e in used):
+            continue
+        out[c["name"]] = (max(ev, c["start_event"]), c["stop_event"])
+    return out
+
+
+@tool(
+    "chip_advice",
+    "When to play FPL chips (Bench Boost, Triple Captain, Free Hit, Wildcard) over the next gameweeks: "
+    "projected points each chip would add per gameweek for a team, blank/double gameweeks, and the best week. "
+    "Give team_id for a specific team; without it, shows league-wide doubles/blanks and the best Triple Captain options.",
+    "fpl",
+    {
+        "team_id": {"type": "integer"},
+        "horizon": {"type": "integer", "description": "Gameweeks to look at (1-8, default 6)"},
+    },
+    sources=[SRC],
+)
+def chip_advice(ctx: Ctx, team_id: int | None = None, horizon: int = 6) -> dict:
+    d = ctx.data
+    horizon = max(1, min(horizon, 8))
+    model = _model(ctx, horizon)
+    if not model.events:
+        raise ToolError("no upcoming gameweeks")
+    players, teams = d.players(), d.teams()
+    pos = {pid: p["element_type"] for pid, p in players.items()}
+    xp = {pid: x["by_event"] for pid, x in model.xp.items()}
+    fixtures_per_team = {ev: {t: 0 for t in teams} for ev in model.events}
+    for t, fxs in model.fixtures.items():
+        for f in fxs:
+            fixtures_per_team[f.event][t] += 1
+
+    def nm(pid: int) -> str:
+        return f"{players[pid]['web_name']} ({teams[players[pid]['team']]['short_name']})"
+
+    weeks = []
+    for ev in model.events:
+        counts = fixtures_per_team[ev]
+        weeks.append(
+            {
+                "gameweek": ev,
+                "teams_with_double": sorted(teams[t]["short_name"] for t, n in counts.items() if n >= 2),
+                "teams_with_blank": sorted(teams[t]["short_name"] for t, n in counts.items() if n == 0),
+            }
+        )
+    if not team_id:
+        for w in weeks:
+            ev = w["gameweek"]
+            best = sorted(players, key=lambda pid: -xp.get(pid, {}).get(ev, 0.0))[:3]
+            w["best_triple_captain"] = [f"{nm(pid)} {xp[pid][ev]:.1f} xp" for pid in best]
+        return {
+            "gameweeks": weeks,
+            "note": "Give team_id to see how many points each chip would add for that team. Usual wisdom: Bench Boost "
+            "and Triple Captain in double gameweeks, Free Hit in blank gameweeks, Wildcard before a fixture swing "
+            "or to set up for doubles. These are projections, not certainties.",
+        }
+
+    hist = d.fpl.entry_history(team_id).data
+    windows = _chip_windows(ctx, hist)
+    _, picks = _latest_picks(ctx, team_id)
+    squad = [pk["element"] for pk in picks["picks"]]
+    selling = _selling_prices(ctx, team_id, squad)
+    bank = picks.get("entry_history", {}).get("bank", 0)
+    budget = bank + sum(selling.values())
+    gains: dict[str, dict[int, float]] = {c: {} for c in CHIP_NAMES}
+    for w in weeks:
+        ev = w["gameweek"]
+        pts = {pid: xp.get(pid, {}).get(ev, 0.0) for pid in squad}
+        xi, bench, cap, total = opt.best_xi(squad, pos, pts)
+        w["your_players_with_double"] = [
+            nm(p) for p in squad if fixtures_per_team[ev][players[p]["team"]] >= 2
+        ]
+        w["your_players_with_blank"] = [
+            nm(p) for p in squad if fixtures_per_team[ev][players[p]["team"]] == 0
+        ]
+        w["projected_points_no_chip"] = total
+        w["bench_boost_gain"] = gains["bboost"][ev] = round(sum(pts[p] for p in bench), 2)
+        w["triple_captain_gain"] = gains["3xc"][ev] = round(pts[cap], 2)
+        w["triple_captain_pick"] = nm(cap)
+        if "freehit" in windows:
+            fh = opt.optimise(
+                players,
+                xp,
+                [],
+                {},
+                opt.Options(
+                    horizon_events=[ev],
+                    bank=budget,
+                    wildcard_now=True,
+                    max_transfers_per_gw=15,
+                    time_limit=20,
+                ),
+            )
+            if fh.gameweeks:
+                w["free_hit_gain"] = gains["freehit"][ev] = round(fh.gameweeks[0].xp_xi - total, 2)
+    if "wildcard" in windows:
+        base = opt.optimise(
+            players,
+            xp,
+            squad,
+            selling,
+            opt.Options(
+                horizon_events=model.events,
+                free_transfers=opt.free_transfers_from_history(hist, model.events[0]),
+                bank=bank,
+                time_limit=30,
+            ),
+        )
+        wc = opt.optimise(
+            players,
+            xp,
+            squad,
+            selling,
+            opt.Options(horizon_events=model.events, bank=bank, wildcard_now=True, time_limit=30),
+        )
+        if base.gameweeks and wc.gameweeks:
+
+            def score(plan: opt.Plan) -> float:
+                return sum(g.xp_xi - 4 * g.hits for g in plan.gameweeks)
+
+            gains["wildcard"][model.events[0]] = round(score(wc) - score(base), 2)
+
+    advice = []
+    for chip, (first, last) in windows.items():
+        in_window = {ev: g for ev, g in gains[chip].items() if first <= ev <= last}
+        label = CHIP_NAMES.get(chip, chip)
+        if not in_window:
+            advice.append(
+                f"{label}: available GW{first}-{last}; no gameweek in that window is inside the projection horizon yet."
+            )
+            continue
+        ev, g = max(in_window.items(), key=lambda kv: kv[1])
+        expires_soon = last <= model.events[-1]
+        if chip == "wildcard":
+            verdict = "worth playing now" if g >= CHIP_BENCHMARK[chip] else "hold"
+            advice.append(
+                f"{label}: a wildcard now projects +{g:.1f} pts over GW{model.events[0]}-{model.events[-1]} vs "
+                f"normal transfers -> {verdict} (benchmark ~{CHIP_BENCHMARK[chip]:.0f})."
+            )
+            continue
+        if g >= CHIP_BENCHMARK[chip]:
+            verdict = f"best in GW{ev} (+{g:.1f} pts), a good week"
+        elif expires_soon:
+            verdict = f"best in GW{ev} (+{g:.1f} pts); below the usual ~{CHIP_BENCHMARK[chip]:.0f} but the chip expires after GW{last}, so use it"
+        else:
+            verdict = f"best so far GW{ev} (+{g:.1f} pts), below the usual ~{CHIP_BENCHMARK[chip]:.0f}: consider holding for a double/blank gameweek"
+        advice.append(f"{label}: {verdict}.")
+    return {
+        "chips_available": {CHIP_NAMES.get(c, c): f"GW{a}-{b}" for c, (a, b) in windows.items()},
+        "advice": advice,
+        "gameweeks": weeks,
+        "note": "Gains are projected points vs not using the chip that week, with the current squad (Free Hit: best "
+        "squad within your selling value). Planned transfers would change them. Projections, not certainties.",
+    }
