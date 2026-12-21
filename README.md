@@ -34,7 +34,7 @@ npx premier-league-agent
 
 To install the `pl-agent` command permanently, run `npm install -g premier-league-agent`, then `pl-agent`.
 
-The npm package is a small launcher. On first run it downloads [uv](https://docs.astral.sh/uv/) (one ~20 MB file, kept in `~/.cache/pl-agent`) unless you already have it. uv then fetches Python and the agent itself. Nothing is installed system-wide.
+The npm package includes the agent. On first run the launcher downloads [uv](https://docs.astral.sh/uv/) (one ~20 MB file, kept in `~/.cache/pl-agent`) unless you already have it. uv then fetches Python and the agent's dependencies. Nothing is installed system-wide.
 
 **With Python 3.10+**, using [uv](https://docs.astral.sh/uv/):
 

@@ -27,7 +27,7 @@ Use it from an MCP client:
 { "mcpServers": { "premier-league": { "command": "npx", "args": ["-y", "premier-league-agent", "mcp"] } } }
 ```
 
-The agent itself is Python. This package is a small launcher: on first run it uses [uv](https://docs.astral.sh/uv/) if you have it. Otherwise it downloads uv once into `~/.cache/pl-agent`, and uv fetches Python and the agent. Needs Node 18+.
+This package includes the Python agent. The launcher uses [uv](https://docs.astral.sh/uv/) if you have it. Otherwise it downloads uv once into `~/.cache/pl-agent`. uv fetches Python and the agent's dependencies. Needs Node 18+.
 
 Environment overrides: `PL_AGENT_UVX` (path to a uvx binary), `PL_AGENT_SOURCE` (where to install the agent from, e.g. a local checkout).
 

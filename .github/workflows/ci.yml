@@ -1,8 +1,7 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
+  workflow_call:
   pull_request:
 
 permissions:
@@ -59,7 +58,7 @@ jobs:
           pl-agent tool plan_transfers wildcard=true horizon=3
 
   npm:
-    # The npm launcher with no uv installed: it must bootstrap uv and run this checkout.
+    # Exercise the same bundled wheel as the published CLI, including uv bootstrap.
     strategy:
       fail-fast: false
       matrix:
@@ -70,10 +69,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip wheel --no-deps --wheel-dir npm/dist .
       - name: Launcher smoke
         shell: bash
-        env:
-          PL_AGENT_SOURCE: ${{ github.workspace }}
         run: |
           node npm/bin/pl-agent.js --version
           node npm/bin/pl-agent.js tools > /dev/null

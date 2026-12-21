@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Thin launcher: runs the Python CLI through uv (https://docs.astral.sh/uv/).
-// uv downloads a suitable Python and the package on first run and caches both,
+// uv installs the bundled wheel and downloads a suitable Python on first run,
 // so users need nothing but Node. If uv isn't installed, the official uv binary
 // is fetched from Astral's GitHub releases into ~/.cache/pl-agent/uv.
 // stdout is never written to here, so `pl-agent mcp` stays a clean MCP stream.
@@ -10,11 +10,13 @@ const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 
 const pkg = require("../package.json");
-const SOURCE =
-  process.env.PL_AGENT_SOURCE ||
-  `https://github.com/mohaimenhasan/premier-league-agent/archive/refs/tags/v${pkg.version}.tar.gz`;
+const wheel = path.join(__dirname, "..", "dist", `premier_league_agent-${pkg.version}-py3-none-any.whl`);
+const checkout = path.resolve(__dirname, "..", "..");
+const unbuilt = !fs.existsSync(wheel) && __dirname === path.join(checkout, "npm", "bin");
+const SOURCE = process.env.PL_AGENT_SOURCE || (unbuilt ? checkout : pathToFileURL(wheel).href);
 const isWin = process.platform === "win32";
 const exe = (name) => (isWin ? `${name}.exe` : name);
 
