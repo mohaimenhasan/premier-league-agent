@@ -109,6 +109,7 @@ class Printer:
         self.c = console
         self.verbose = verbose
         self.status = None
+        self.markdown = None
         self.streamed = False
 
     def _spin(self, text: str) -> None:
@@ -120,6 +121,9 @@ class Printer:
         if self.status:
             self.status.stop()
             self.status = None
+        if self.markdown:
+            self.markdown.close()
+            self.markdown = None
 
     def __call__(self, kind: str, p: dict) -> None:
         if kind == "route" and self.verbose:
@@ -136,14 +140,17 @@ class Printer:
             elif self.verbose:
                 self.c.print(f"[dim]    {p['chars']} chars[/]")
         elif kind == "token":
-            if not self.streamed:
+            if self.markdown is None:
+                from pl_agent.render import MarkdownStream
+
                 self._stop()
-                self.streamed = True
-                self.c.print("[bold blue]agent>[/] ", end="")
-            self.c.print(p["text"], end="", markup=False, highlight=False)
+                if not self.streamed:
+                    self.streamed = True
+                    self.c.print("[bold blue]agent>[/]")
+                self.markdown = MarkdownStream(self.c)
+            self.markdown.feed(p["text"])
         elif kind == "stream_end":
-            if self.streamed:
-                self.c.print()
+            self._stop()
         elif kind == "review":
             self._spin(f"double-checking numbers with {p['model']}...")
         elif kind == "error":
