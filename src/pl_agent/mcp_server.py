@@ -19,18 +19,22 @@ SUPPORTED = ["2025-06-18", "2025-03-26", "2024-11-05"]
 INSTRUCTIONS = (
     "Live Premier League and Fantasy Premier League data (official FPL and premierleague.com APIs). "
     "Use these tools for any fact about fixtures, results, the table, players, prices, injuries or FPL; "
-    "don't answer such facts from memory."
+    "don't answer such facts from memory. For the user's own FPL team, never guess a team ID. "
 )
 
 
-def tool_list() -> list[dict]:
+def tool_list(connected: bool = False) -> list[dict]:
     out = []
     for t in REGISTRY.values():
         out.append(
             {
                 "name": t.name,
                 "description": t.description,
-                "inputSchema": {"type": "object", "properties": t.params, "required": t.required},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": t.params,
+                    "required": [k for k in t.required if not (connected and k == "team_id")],
+                },
                 "annotations": {"readOnlyHint": True, "openWorldHint": True},
             }
         )
@@ -42,18 +46,24 @@ def handle(ctx: Ctx, msg: dict) -> dict | None:
     if mid is None:  # notification
         return None
     params = msg.get("params") or {}
+    connected = bool(ctx and ctx.team_id)
     if method == "initialize":
         want = params.get("protocolVersion")
         result = {
             "protocolVersion": want if want in SUPPORTED else SUPPORTED[0],
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "premier-league-agent", "version": __version__},
-            "instructions": INSTRUCTIONS,
+            "instructions": INSTRUCTIONS
+            + (
+                "A team ID is saved. Omit team_id to use it."
+                if connected
+                else "If missing, ask for the number after /entry/ in the URL of their FPL Points page."
+            ),
         }
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": tool_list()}
+        result = {"tools": tool_list(connected)}
     elif method == "tools/call":
         name = params.get("name", "")
         if name not in REGISTRY:

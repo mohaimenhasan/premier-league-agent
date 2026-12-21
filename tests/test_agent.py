@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from pl_agent import agent as agent_mod
 from pl_agent.agent import Agent, compact, unsupported_numbers
 from pl_agent.config import Settings
@@ -131,3 +133,81 @@ def test_invented_override_arguments_are_dropped(monkeypatch):
     a, calls = make_agent(p, monkeypatch=monkeypatch, results={"plan_transfers": {}})
     a.ask("team 1, I have 1.5m in the bank")
     assert calls[0][1]["bank"] == 1.5 and "free_transfers" not in calls[0][1]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Can you review my Premier League fantasy team?",
+        "Rate my team 2 free transfers, 1.5m in the bank",
+        "Plan my transfers for the next 3 gameweeks",
+        "Who should I captain in GW17?",
+        "How many points did I score?",
+        "Is anyone in my squad injured?",
+        "When should I use my chips?",
+    ],
+)
+def test_personal_question_asks_before_calling_model(monkeypatch, question):
+    agent, calls = make_agent(FakeProvider([]), monkeypatch=monkeypatch)
+    answer = agent.ask(question, stream=True)
+    assert answer.needs_team_id and "Points" in answer.text and "/entry/" in answer.text
+    assert not calls and not agent.history
+
+
+@pytest.mark.parametrize(
+    "reply", ["42", "My team ID is 42", "https://fantasy.premierleague.com/entry/42/event/17"]
+)
+def test_id_reply_resumes_original_question_and_only_lasts_for_chat(monkeypatch, reply):
+    provider = FakeProvider(
+        [
+            Reply("", [ToolCall("a", "plan_transfers", {"team_id": 17})]),
+            Reply("Plan"),
+            Reply("", [ToolCall("b", "captain_picks", {})]),
+            Reply("Captain"),
+        ]
+    )
+    agent, calls = make_agent(provider, monkeypatch=monkeypatch)
+    question = "Plan my transfers for GW17"
+    assert agent.ask(question).needs_team_id
+    for invalid in ("0", "-2", "1.5", "bad", "https://example.org/entry/12/event/17"):
+        assert agent.ask(invalid).needs_team_id
+    assert agent.ask(reply).text == "Plan"
+    assert provider.calls[0][0][1]["content"] == question
+    assert agent.ask("Who should I captain?").text == "Captain"
+    assert calls == [("plan_transfers", {"team_id": 42}), ("captain_picks", {"team_id": 42})]
+    agent.reset()
+    assert agent.ask(question).needs_team_id
+
+
+def test_saved_id_and_explicit_one_off_id(monkeypatch):
+    provider = FakeProvider(
+        [
+            Reply("", [ToolCall("a", "fpl_team", {})]),
+            Reply("Other"),
+            Reply("", [ToolCall("b", "fpl_team", {"team_id": 1234567})]),
+            Reply("Mine"),
+        ]
+    )
+    agent, calls = make_agent(provider, monkeypatch=monkeypatch)
+    agent.s.team_id = 77
+    agent.reset()
+    agent.ask("Review my team, team_id=39")
+    agent.ask("Show my team")
+    assert calls == [("fpl_team", {"team_id": 39}), ("fpl_team", {"team_id": 77})]
+
+
+def test_skip_and_general_questions_do_not_require_a_team(monkeypatch):
+    provider = FakeProvider([Reply("Captain options"), Reply("Rules"), Reply("Fixtures")])
+    agent, _ = make_agent(provider, monkeypatch=monkeypatch)
+    assert agent.ask("Rate my team").needs_team_id
+    assert not agent.ask("skip").needs_team_id
+    assert agent.ask("Best FPL captains for GW17?").text == "Captain options"
+    assert agent.ask("How do I change my captain?").text == "Rules"
+    assert agent.ask("Arsenal's next 3 fixtures").text == "Fixtures"
+
+
+def test_unexpected_manager_tool_never_uses_a_guessed_id(monkeypatch):
+    provider = FakeProvider([Reply("", [ToolCall("a", "fpl_team", {"team_id": 1234567})])])
+    agent, calls = make_agent(provider, monkeypatch=monkeypatch)
+    assert agent.ask("Look up this manager").needs_team_id
+    assert not calls

@@ -13,9 +13,9 @@ Arsenal's next 3 fixtures (as of 21 Dec 2026 01:45 UTC):
  19  Sat 02 Jan 2027 15:00 UTC  Ipswich Town    Home   2
 ```
 
-- **Live and keyless.** Data comes straight from the official FPL API and premierleague.com (Opta). No API keys, no login, no scraping.
+- **Live football data.** Reading public stats from FPL and premierleague.com (Opta) needs no API key.
 - **Your team, safely.** Save your FPL team id, and optionally import your exact selling prices and free transfers from your own browser. No password, ever.
-- **Bring your own model.** Local Ollama by default (works on a laptop CPU), or any OpenAI-compatible API: OpenAI, Ollama cloud, OpenRouter, Groq, LM Studio, vLLM.
+- **Pick your AI.** Use your own OpenAI, Claude or Gemini API key, or run Ollama locally without a key.
 - **Real maths.** Expected points come from a component model (minutes, xG/xA, clean-sheet odds, bonus, defensive contributions). Transfers, captain, bench and chips come from a mixed-integer solver. The language model never does the maths.
 - **Checked accuracy.** Every number in an answer is checked against the data the tools returned. A daily job cross-checks the two official sources and diffs the data day to day. See [Accuracy](#accuracy).
 - **Works in other apps.** `pl-agent mcp` exposes every tool to Claude Desktop, Claude Code, VS Code, Cursor and other MCP clients.
@@ -25,10 +25,14 @@ Arsenal's next 3 fixtures (as of 21 Dec 2026 01:45 UTC):
 **With Node.js** (easiest, nothing else needed):
 
 ```sh
-npx premier-league-agent          # run it once
-npm install -g premier-league-agent
-pl-agent doctor
+npx premier-league-agent
 ```
+
+1. Choose **OpenAI**, **Claude**, **Gemini**, or **Ollama**.
+2. For cloud AI, open the link shown, create an API key and paste it at the hidden prompt. Press Enter even though you can't see the key. Never paste it into chat.
+3. Ask a question, for example "Who should I captain?" The agent will ask for your [FPL team ID](#connect-your-fpl-team) if it needs your squad.
+
+To install the `pl-agent` command permanently, run `npm install -g premier-league-agent`, then `pl-agent`.
 
 The npm package is a small launcher. On first run it downloads [uv](https://docs.astral.sh/uv/) (one ~20 MB file, kept in `~/.cache/pl-agent`) unless you already have it. uv then fetches Python and the agent itself. Nothing is installed system-wide.
 
@@ -47,19 +51,23 @@ pipx install git+https://github.com/mohaimenhasan/premier-league-agent
 pip install git+https://github.com/mohaimenhasan/premier-league-agent
 ```
 
-Then check everything is reachable:
+Start the same guided setup:
 
 ```sh
-pl-agent doctor
+pl-agent
 ```
 
 ## Connect your FPL team
+
+Ask "Who should I captain?" or "Plan my transfers" in chat. If you haven't connected a team, the agent asks for your **FPL team ID** before calling the model. Reply with the number or paste your Points page URL. It resumes your question and remembers the ID until you type `/reset` or exit. Type `skip` to cancel.
+
+The ID is the number after `/entry/` in your Points page URL. For example, `fantasy.premierleague.com/entry/1234567/event/16` means team **1234567**, not gameweek 16. To save it across chats and use it with MCP:
 
 ```sh
 pl-agent connect --team-id 1234567
 ```
 
-Your team id is the number in the URL of your Points page: `fantasy.premierleague.com/entry/<id>/event/16`. Once saved, "my team", "plan my transfers" and "when should I use my chips" just work, in chat and over MCP.
+You can also include `team ID 1234567` in a question. Interactive `pl-agent ask` prompts when needed. Piped output and `ask --json` never wait for input; JSON includes `"needs_team_id": true` when the ID is missing.
 
 With only the team id, the agent sees what FPL shows publicly: your squad at the last deadline, history, chips used and mini-leagues. Free transfers are worked out from your history, and selling prices are estimated with FPL's 50% sell-on rule.
 
@@ -79,16 +87,20 @@ The file stays on your computer and is ignored once the next deadline passes. Ev
 
 ## Pick a model
 
-The agent talks to any OpenAI-compatible chat API. Settings come from environment variables (`PL_AGENT_<NAME>`) or `~/.config/pl-agent/config.toml` (`pl-agent config init` writes one).
+Run `pl-agent login` to change provider or replace a key. In chat, `/login` starts a fresh conversation when you switch. The app checks which models your key can access and picks one for you.
 
 | Setup | How |
 |---|---|
-| **Local, private, free** (default) | Install [Ollama](https://ollama.com), then `ollama pull nemotron-3-nano:4b`. Any tool-calling model works (`qwen3:4b`, `llama3.1:8b`...). |
-| **Ollama cloud** (fast, free tier) | `ollama signin`, then `pl-agent config set model gpt-oss:120b-cloud` |
-| **OpenAI** | `pl-agent config set base_url https://api.openai.com/v1`, `pl-agent config set model gpt-4.1-mini`, `pl-agent config set api_key sk-...` |
-| **Any OpenAI-compatible API** | Set `base_url`, `model` and `api_key` the same way (OpenRouter, Groq, LM Studio, vLLM, llama.cpp server). |
+| **1. OpenAI** | [Create a key on the OpenAI Platform](https://platform.openai.com/api-keys) |
+| **2. Claude** | [Create a key in the Claude Console](https://platform.claude.com/keys/api-keys) |
+| **3. Gemini** | [Create a key in Google AI Studio](https://aistudio.google.com/apikey) |
+| **4. Ollama** | [Install Ollama](https://ollama.com/download), then run `ollama pull nemotron-3-nano:4b`. No key needed for local models. |
 
-Optional: set `escalate_model` (and `escalate_base_url` / `escalate_api_key` if it lives elsewhere) to a stronger model. When an answer contains a number that isn't in the fetched data, that model reviews and fixes the answer. Without it, you get a warning note instead.
+Cloud providers receive your questions and tool results, including team details if you ask about your squad. API usage can cost extra even if you pay for a chat subscription. The setup saves keys in your computer's password store, not in the config file. If no store is available, chat can use the key for the current session only. `pl-agent logout` removes the saved provider keys and selection, not your FPL team ID. It doesn't revoke keys at the provider.
+
+Already configured? The setup skips existing model settings, non-interactive runs, JSON, MCP and direct tools. For a custom OpenAI-compatible endpoint, set `PL_AGENT_BASE_URL`, `PL_AGENT_MODEL` and `PL_AGENT_API_KEY`. Environment variables override `~/.config/pl-agent/config.toml`. Use `pl-agent doctor` to check connectivity.
+
+Optional: set `escalate_model` to a stronger model. If it lives at a different endpoint, set `escalate_base_url` and provide a separate `PL_AGENT_ESCALATE_API_KEY`. When an answer contains a number that isn't in the fetched data, that model reviews the answer. Without it, you get a warning note instead.
 
 On a CPU-only machine a 4B model needs about 1–2 minutes per answer. The prompt is kept under ~2,000 tokens so that stays practical. A cloud model answers in seconds.
 

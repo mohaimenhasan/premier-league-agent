@@ -2,8 +2,8 @@ import io
 import json
 
 from pl_agent.checker import Checker, diff, report_markdown
-from pl_agent.mcp_server import serve
-from pl_agent.tools import REGISTRY
+from pl_agent.mcp_server import handle, serve
+from pl_agent.tools import REGISTRY, Ctx
 
 
 def entry(tid, name, pos, w, d, lost, gf, ga, pts=None):
@@ -109,3 +109,12 @@ def test_mcp_unknown_tool_is_an_error():
         {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "x", "arguments": {}}}
     )
     assert r["error"]["code"] == -32602
+
+
+def test_mcp_prompts_for_missing_id_but_accepts_a_saved_team(data):
+    request = {"id": 1, "method": "tools/call", "params": {"name": "fpl_team", "arguments": {}}}
+    error = handle(Ctx(data), request)["result"]
+    assert error["isError"] and "/entry/" in error["content"][0]["text"]
+    tools = handle(Ctx(data, team_id=42), {"id": 2, "method": "tools/list"})["result"]["tools"]
+    squad = next(t for t in tools if t["name"] == "fpl_team")
+    assert "team_id" not in squad["inputSchema"]["required"]

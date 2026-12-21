@@ -15,11 +15,12 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from pl_agent import account
 from pl_agent.config import Settings
 from pl_agent.http import HttpCache
 from pl_agent.prompts import system_prompt
 from pl_agent.providers import ChatProvider, ProviderError, Reply
-from pl_agent.router import route
+from pl_agent.router import personal_fpl_question, route
 from pl_agent.sources import Data
 from pl_agent.tools import REGISTRY, SKILLS, Ctx, run_tool
 
@@ -34,6 +35,7 @@ class Answer:
     reviewed_by: str = ""
     steps: int = 0
     skills: list[str] = field(default_factory=list)
+    needs_team_id: bool = False
 
 
 # --------------------------------------------------------------------------- tool output trimming
@@ -123,8 +125,6 @@ Keep it short and keep the useful advice. Output only the final answer."""
 
 def make_ctx(s: Settings, data) -> Ctx:
     """Tool context with the user's saved team id and imported my-team data, if any."""
-    from pl_agent import account
-
     try:
         acc = account.load(s.cache_dir, data)
     except Exception:
@@ -151,27 +151,69 @@ class Agent:
             reviewer = ChatProvider(
                 self.s.escalate_base_url or self.s.base_url,
                 self.s.escalate_model,
-                self.s.escalate_api_key or self.s.api_key,
+                self.s.reviewer_key,
                 self.s.request_timeout,
                 self.s.num_ctx,
             )
         self.reviewer = reviewer
         self.on_event = on_event or (lambda kind, payload: None)
         self.history: list[dict] = []  # final user/assistant turns only, to keep prompts small
+        self._pending_question: str | None = None
 
     def reset(self) -> None:
         self.history.clear()
+        self._pending_question = None
+        self.ctx.team_id = self.s.team_id or None
 
     def tools_for(self, skills: list[str]) -> list[dict]:
         return [t.schema() for t in REGISTRY.values() if t.skill in skills]
 
+    def _ask_team_id(self, question: str) -> Answer:
+        self._pending_question = question
+        return Answer(
+            f"What's your FPL team ID? {account.TEAM_ID_HELP}\n\n"
+            "Enter the number or paste your Points URL to continue, or type `skip` to cancel. "
+            "To save it for future chats, run `pl-agent connect --team-id <id>`.",
+            skills=["core", "fpl"],
+            needs_team_id=True,
+        )
+
     def ask(self, question: str, stream: bool = False) -> Answer:
+        pending = self._pending_question
+        supplied_id = account.team_id_from_text(question, reply=bool(pending))
+        if (
+            not pending
+            and not supplied_id
+            and re.search(r"\b(?:where|how|what)\b.*\b(?:team|fpl|entry) id\??$", question.strip(), re.I)
+        ):
+            return Answer(account.TEAM_ID_HELP)
+        if pending:
+            if question.strip().lower() in {"skip", "cancel"}:
+                self._pending_question = None
+                return Answer("Cancelled. You can still ask general FPL questions.")
+            if not supplied_id:
+                answer = self._ask_team_id(pending)
+                answer.text = "Enter a positive team ID or your FPL Points page URL. " + answer.text
+                return answer
+            question = pending
+            self._pending_question = None
+
+        personal = bool(pending) or personal_fpl_question(question)
+        team_id = supplied_id or self.ctx.team_id
+        if personal and not team_id:
+            return self._ask_team_id(question)
+        if personal and supplied_id and not self.ctx.team_id:
+            self.ctx.team_id = supplied_id
+
         last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
         skills = route(question, last_user)
+        if (personal or supplied_id) and "fpl" not in skills:
+            skills.insert(1, "fpl")
         tools = self.tools_for(skills)
         self.on_event("route", {"skills": skills, "tools": [t["function"]["name"] for t in tools]})
+        exact = bool(self.ctx.account and self.ctx.account.get("team_id") == team_id)
         messages = [
-            {"role": "system", "content": system_prompt(self.data, self.ctx.team_id, bool(self.ctx.account))},
+            {"role": "system", "content": system_prompt(self.data, team_id, exact)},
             *self.history[-6:],
         ]
         messages.append({"role": "user", "content": question})
@@ -188,6 +230,16 @@ class Agent:
                 break
             for call in reply.tool_calls:
                 call.arguments = self._drop_invented_overrides(call.name, call.arguments, question)
+                tool = REGISTRY.get(call.name)
+                if tool and "team_id" in tool.params:
+                    if team_id:
+                        call.arguments["team_id"] = team_id
+                    elif "team_id" in tool.required or (
+                        call.name == "plan_transfers" and not call.arguments.get("wildcard")
+                    ):
+                        return self._ask_team_id(question)
+                    else:
+                        call.arguments.pop("team_id", None)
             messages.append(reply.message())
             for call in reply.tool_calls:
                 key = call.name + json.dumps(call.arguments, sort_keys=True)

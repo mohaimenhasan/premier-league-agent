@@ -18,6 +18,7 @@ from typing import Any
 
 from rapidfuzz import fuzz, process
 
+from pl_agent.account import TEAM_ID_HELP
 from pl_agent.sources import Data
 
 
@@ -82,7 +83,9 @@ class Tool:
             clean["team_id"] = ctx.team_id
         missing = [r for r in self.required if r not in clean]
         if missing:
-            hint = " (run `pl-agent connect --team-id <id>` to save yours)" if "team_id" in missing else ""
+            hint = ""
+            if "team_id" in missing:
+                hint = f". {TEAM_ID_HELP} Run `pl-agent connect --team-id <id>` to save it."
             raise ToolError(f"missing required argument(s): {', '.join(missing)}{hint}")
         result = self.fn(ctx, **clean)
         result.setdefault("as_of", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))

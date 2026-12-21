@@ -25,12 +25,14 @@ class ToolCall:
     id: str
     name: str
     arguments: dict
+    extra_content: dict | None = None
 
     def to_message(self) -> dict:
         return {
             "id": self.id,
             "type": "function",
             "function": {"name": self.name, "arguments": json.dumps(self.arguments)},
+            **({"extra_content": self.extra_content} if self.extra_content else {}),
         }
 
 
@@ -67,6 +69,11 @@ def is_ollama(base_url: str) -> bool:
     return ":11434" in base_url or "ollama" in base_url.lower()
 
 
+OPENAI = "https://api.openai.com/v1"
+CLAUDE = "https://api.anthropic.com/v1"
+GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+
 class ChatProvider:
     def __init__(
         self,
@@ -101,32 +108,48 @@ class ChatProvider:
                 return self._ollama(messages, tools, on_token, temperature)
             return self._openai(messages, tools, on_token, temperature)
         except httpx.HTTPStatusError as e:
-            body = e.response.text[:500]
-            raise ProviderError(
-                f"{self.model} at {self.base_url}: HTTP {e.response.status_code}: {body}"
-            ) from None
+            status = e.response.status_code
+            if status in (401, 403):
+                raise ProviderError("Access denied. Run 'pl-agent login' to check your API key.") from None
+            if status == 429:
+                raise ProviderError(
+                    "Usage limit reached. Check your provider's billing or try later."
+                ) from None
+            body = e.response.text if e.response.is_stream_consumed else ""
+            if self.api_key:
+                body = body.replace(self.api_key, "[redacted]")
+            raise ProviderError(f"{self.model} at {self.base_url}: HTTP {status}: {body[:500]}") from None
         except httpx.HTTPError as e:
             raise ProviderError(f"could not reach {self.base_url} ({type(e).__name__}: {e})") from None
 
-    def ping(self) -> str:
-        """Cheap connectivity check; returns a short description."""
+    def available_models(self) -> list[str]:
+        """Check access without sending a prompt or generating billable tokens."""
         if self.native:
             root = self.base_url.removesuffix("/v1")
             r = self.client.get(f"{root}/api/tags")
             r.raise_for_status()
-            names = [m["name"] for m in r.json().get("models", [])]
+            return [m["name"] for m in r.json()["models"]]
+        headers = {"anthropic-version": "2023-06-01"} if self.base_url == CLAUDE else {}
+        r = self.client.get(f"{self.base_url}/models", headers=headers)
+        r.raise_for_status()
+        return [m["id"].removeprefix("models/") for m in r.json()["data"]]
+
+    def ping(self) -> str:
+        """Cheap connectivity check; returns a short description."""
+        names = self.available_models()
+        if self.native:
             ok = any(n == self.model or n.split(":")[0] == self.model for n in names) or self.model.endswith(
                 "cloud"
             )
             return f"ollama ok, {len(names)} models; {self.model} {'installed' if ok else 'NOT installed (ollama pull ' + self.model + ')'}"
-        r = self.client.get(f"{self.base_url}/models")
-        r.raise_for_status()
-        return f"ok ({len(r.json().get('data', []))} models listed)"
+        return f"ok ({len(names)} models listed)"
 
     # -- OpenAI-compatible -------------------------------------------------------
 
     def _openai(self, messages, tools, on_token, temperature) -> Reply:
-        body: dict = {"model": self.model, "messages": messages, "temperature": temperature}
+        body: dict = {"model": self.model, "messages": messages}
+        if self.base_url not in (OPENAI, CLAUDE, GEMINI):
+            body["temperature"] = temperature
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -138,7 +161,10 @@ class ChatProvider:
             msg = data["choices"][0]["message"]
             calls = [
                 ToolCall(
-                    c.get("id") or _id(), c["function"]["name"], _parse_args(c["function"].get("arguments"))
+                    c.get("id") or _id(),
+                    c["function"]["name"],
+                    _parse_args(c["function"].get("arguments")),
+                    c.get("extra_content"),
                 )
                 for c in msg.get("tool_calls") or []
             ]
@@ -163,11 +189,15 @@ class ChatProvider:
                     for tc in delta.get("tool_calls") or []:
                         slot = parts.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
                         slot["id"] = tc.get("id") or slot["id"]
+                        # Gemini requires the original thought signature on the next tool turn.
+                        if tc.get("extra_content"):
+                            slot["extra_content"] = tc["extra_content"]
                         fn = tc.get("function") or {}
                         slot["name"] += fn.get("name") or ""
                         slot["args"] += fn.get("arguments") or ""
         calls = [
-            ToolCall(s["id"] or _id(), s["name"], _parse_args(s["args"])) for _, s in sorted(parts.items())
+            ToolCall(s["id"] or _id(), s["name"], _parse_args(s["args"]), s.get("extra_content"))
+            for _, s in sorted(parts.items())
         ]
         return _fallback(Reply("".join(content), calls, usage))
 

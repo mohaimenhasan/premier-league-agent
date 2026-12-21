@@ -190,6 +190,25 @@ KEYWORDS: dict[str, list[str]] = {
 DEFAULT = ["fpl", "matches", "table"]
 
 
+_PERSONAL_FPL = re.compile(
+    r"\b(?:my (?:(?:(?:premier league|e?pl) )?fantasy|fpl|team|squad|line ?up|starting (?:xi|11)|"
+    r"bench|captain|(?:free )?transfers?|chips?|wildcard|free hit|rank|points|players?|picks?|gw\d+)"
+    r"|rmt|(?:my stats|did i do) in (?:fpl|fantasy)"
+    r"|who(?:m)? (?:should|do|can) i (?:captain|bench|start|sell|transfer|bring in)"
+    r"|(?:what|which) transfers? (?:should|can) i (?:make|do)"
+    r"|should i (?:play |use )?(?:wildcard|free hit|bench boost|triple captain|take a hit)"
+    r"|(?:free transfers?|chips?|points) (?:do|did) i (?:have|get|score))\b"
+)
+
+
+def personal_fpl_question(question: str) -> bool:
+    """Requests that need the manager's actual squad rather than league-wide advice."""
+    q = re.sub(r"[\s_-]+", " ", question.lower())
+    if re.search(r"\b(?:how (?:do i|to) (?:change|set|pick)|how many players can i|what happens if)\b", q):
+        return False
+    return bool(_PERSONAL_FPL.search(q))
+
+
 def route(question: str, history: str = "") -> list[str]:
     q = " " + re.sub(r"\s+", " ", (question or "").lower()) + " "
     picked = [skill for skill, words in KEYWORDS.items() if any(w in q for w in words)]

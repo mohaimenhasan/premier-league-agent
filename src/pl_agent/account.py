@@ -18,12 +18,34 @@ Two levels:
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pl_agent.sources import Data
 
 FILE = "my-team.json"
+TEAM_ID_HELP = (
+    "Open your FPL Points page in a browser. Your team ID is the number after /entry/ in the address. "
+    "For example, in fantasy.premierleague.com/entry/1234567/event/16 it's 1234567."
+)
+
+_TEAM_ID = re.compile(
+    r"(?:(?<![\w.])(?:https?://)?fantasy\.premierleague\.com/entry/"
+    r"|\b(?:team|entry|manager|fpl)[ _-]*id\b\s*(?:is\s+|[:=]\s*)?#?"
+    r"|\bteam\s+(?:is\s+|#)?(?=\d{5,}|\d+(?:[.,!?]|$)))"
+    r"([0-9]{1,10})(?![\w-]|\.[0-9])",
+    re.I,
+)
+
+
+def team_id_from_text(text: str, *, reply: bool = False) -> int | None:
+    """Only accept an unlabelled number when we just asked for it, never a budget or GW."""
+    text = text.strip()
+    match = _TEAM_ID.search(text)
+    if not match and reply:
+        match = re.fullmatch(r"(?:(?:my )?id\s*(?:is|[:=])?\s*)?#?([0-9]{1,10})", text, re.I)
+    return (int(match[1]) or None) if match else None
 
 
 class ImportErrorFPL(ValueError):
