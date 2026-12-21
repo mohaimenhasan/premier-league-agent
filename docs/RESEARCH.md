@@ -187,6 +187,16 @@ Keep the core prompt tiny and load domain instructions only when needed:
 
 A small router picks which skill's tools to show the model on each turn. That keeps the tool list short, which matters a lot on small local models.
 
-## Open questions
-- Python or TypeScript? (Leaning Python: the solver and stats libraries are better, and `uvx` makes install one command.)
-- Name: `premier-league-agent` is free on both PyPI and npm (checked 2026-12-20).
+## 9. What was built (2026-12-21)
+
+The open questions are settled. Details: [ARCHITECTURE.md](ARCHITECTURE.md) and [MODEL.md](MODEL.md).
+
+- **Python**, installable with `uvx` / `uv tool install` / `pipx` straight from GitHub. PuLP with the HiGHS solver (`highspy` wheels on every platform).
+- **Name:** `premier-league-agent`; the command is `pl-agent`.
+- **Sources:** FPL API + Pulselive only (both keyless). The id links were verified: FPL `team.code` = PL team id, `player.code` = PL player id, `fixture.code` = PL match id. Pulselive leaderboards silently ignore unknown sort keys and return unsorted rows, so only verified keys are used and every response is checked for sort order.
+- **Agent design:** OpenAI's practical agents guide (a single agent, a few well-described tools, a step limit, guardrails) plus a light version of the HydraFusion draft → critique → revise idea. Answers are checked for numbers that aren't in the tool output, and only those go to an optional stronger model.
+- **No vector DB.** Structured tools, rapidfuzz for names, BM25 over two small markdown notes.
+- **Prompt budget held:** 600–1,750 tokens per turn including tool schemas, vs ~16,800 for Claude Code. On the i7-8700 CPU, `nemotron-3-nano:4b` answers a fixtures question in about 75–95 s end to end.
+- **MCP:** our own ~100-line stdio JSON-RPC server, because the official SDK's API changed between 1.x and 2.x. Verified with the official Python MCP client.
+- **Accuracy:** `pl-agent check` plus a daily GitHub Action (cross-source scores, kick-offs, table, invariants, schema, sort keys, model backtest, snapshot diffs), with automatic issues on failure.
+- **Model:** a component xP model, backtested against a form baseline on GW8–15 (top-20 picks: 4.97 vs 3.88 actual points per player).

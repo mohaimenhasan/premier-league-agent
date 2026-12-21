@@ -1,0 +1,51 @@
+# Architecture
+
+```
+question
+  │
+  ▼
+router.py ── keyword match → skills (core + fpl / matches / table / stats / rules)
+  │
+  ▼
+agent.py ── loop (max 8 steps):
+  │           model(system prompt + short history + question, tools of the chosen skills)
+  │             ├─ tool calls → tools/* → live data (cached) → compacted JSON → back to the model
+  │             └─ text      → final answer
+  │
+  ├─ verifier: every number in the answer must appear in the tool results (rounding allowed)
+  │     └─ mismatch → reviewer model rewrites the answer (if configured), else a visible warning
+  ▼
+answer (+ which tools ran, unsupported numbers, reviewer)
+```
+
+## Modules
+
+| Module | Job |
+|---|---|
+| `config.py` | Settings from env vars (`PL_AGENT_*`) > `~/.config/pl-agent/config.toml` > defaults |
+| `http.py` | Disk cache with fetch time, TTLs, retries with backoff, polite rate limit, serves stale cache only if the source is down |
+| `sources.py` | FPL and premierleague.com (Pulselive) clients and the id links between them (FPL `team.code` = PL team id, `player.code` = PL player id, `fixture.code` = PL match id) |
+| `tools/` | The tool registry plus FPL, match, stats and rules tools. Each tool returns small, pre-digested JSON with `as_of` and `source` |
+| `projections.py` | Expected-points model ([MODEL.md](MODEL.md)) |
+| `optimizer.py` | MILP for transfers, captain, bench; best XI; selling prices; free-transfer history |
+| `providers.py` | OpenAI-compatible chat (streaming tool-call deltas) and native Ollama (`num_ctx`, thinking off). Picks up tool calls that small models write as text |
+| `router.py`, `prompts.py` | Keep the prompt small: about 600–1,750 tokens including tool schemas |
+| `agent.py` | The loop, tool-output trimming, repeat-call cache, number verifier, reviewer pass |
+| `mcp_server.py` | MCP over stdio (JSON-RPC), dependency-free |
+| `checker.py` | Data-accuracy checks, snapshots, diffs, markdown report |
+| `backtest.py` | Point-in-time model rebuild and scoring |
+| `cli.py` | `chat`, `ask`, `tool`, `tools`, `mcp`, `check`, `backtest`, `doctor`, `config` |
+
+## Design choices
+
+**One agent, few tools per turn.** This follows OpenAI's *A practical guide to building agents*: start with a single agent and well-described tools, with an explicit exit condition (a final answer, or the step limit). Small local models pick tools much more reliably from 5–13 schemas than from 25, so the router shows only the relevant skill groups. `core` is always included, and the model can call any tool.
+
+**Tools do the work.** Name matching, maths, sorting and optimisation are deterministic code with tests. The model chooses tools and explains results. This is what makes a 4B model usable.
+
+**Verify, then escalate.** The answer is checked against the evidence. A stronger model is called only when the check fails. This borrows the draft → critique → revise idea from multi-model ensembles like GitHub's HydraFusion, but pays for the second model only when it's needed.
+
+**No vector database.** The data is structured and live, so structured tools beat retrieval. Fuzzy name matching (rapidfuzz) covers names, and a small BM25 index covers the rules notes. Embeddings would add install weight and a model download for no accuracy gain.
+
+**Tool output written for the model.** Fields are named for what they mean: team-perspective fixtures (`opponent`, `venue: away`) rather than `home`/`away` columns. An early test showed a 4B model misreading home/away columns; after the change it was correct.
+
+**Fail loudly.** Unknown players and teams return errors with suggestions instead of a best guess. Unsorted stat leaderboards are rejected. Missing fields fail the daily check.
