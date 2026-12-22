@@ -231,27 +231,30 @@ def cmd_chat(s: Settings, args) -> int:
     c.print(f"[dim]{HELP_CHAT}[/]\n")
     read = _chat_prompt(c)
     while True:
+        shot = None
         try:
             q = read().strip()
             if q.lower().startswith("/screenshot ") or q.lower() == "/screenshot":
-                file = q[len("/screenshot") :].strip() or c.input("Screenshot file (drag it here): ").strip()
-                if file:
-                    _read_screenshot(c, s, agent, file)
-                continue
-            if q.startswith("/"):
+                shot = q[len("/screenshot") :].strip()
+            elif q.startswith("/"):
                 q = q.lower()
                 if q not in CHAT_COMMANDS:
                     if q != "/":
                         c.print("Unknown command. Choose one below.")
                     q = _command_menu(c)
                 if q == "/screenshot":
-                    file = c.input("Screenshot file (drag it here): ").strip()
-                    if file:
-                        _read_screenshot(c, s, agent, file)
-                    continue
+                    shot = ""
+            if shot is not None:
+                shot = shot or c.input("Screenshot file (drag it here): ").strip()
         except (EOFError, KeyboardInterrupt):
             c.print()
             return 0
+        if shot is not None:
+            pending = agent.pending_question
+            if not (shot and _read_screenshot(c, s, agent, shot) and pending):
+                continue
+            c.print(f"[dim]Back to your question: {pending}[/]")
+            q = pending
         if not q:
             continue
         if q in ("/exit", "/quit", "exit", "quit"):
@@ -300,12 +303,14 @@ def cmd_chat(s: Settings, args) -> int:
         if not printer.streamed:
             c.print("[bold blue]agent>[/]")
         _render(c, answer, printer.streamed)
+        if answer.needs_team_id and not agent.ctx.squad:
+            c.print("[dim]No team ID to hand? Type /screenshot to read your squad from a screenshot.[/]")
         c.print()
 
 
 def cmd_ask(s: Settings, args) -> int:
     from pl_agent.account import TEAM_ID_HELP
-    from pl_agent.agent import Agent
+    from pl_agent.agent import SCREENSHOT_NO_HISTORY, Agent
     from pl_agent.providers import ProviderError
 
     question = " ".join(args.question)
@@ -313,7 +318,7 @@ def cmd_ask(s: Settings, args) -> int:
 
     def retry_for(agent) -> str:
         if agent.ctx.squad:
-            return f"Your screenshot shows your squad, but not your points or rank history. {retry}"
+            return f"{SCREENSHOT_NO_HISTORY} {retry}"
         return f"{retry} Or read your squad from a screenshot: `pl-agent connect --screenshot team.png`."
 
     if args.json:

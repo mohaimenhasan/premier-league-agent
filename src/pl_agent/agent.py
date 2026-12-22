@@ -119,6 +119,7 @@ def unsupported_numbers(answer: str, evidence: str) -> list[str]:
 # --------------------------------------------------------------------------- agent
 
 FINAL_NUDGE = "Stop calling tools. Answer the user's question now using only the tool results above."
+SCREENSHOT_NO_HISTORY = "Your screenshot shows your squad, but not your points or rank history."
 REVIEW = """You check answers written by a smaller model. Below are the user's question, the raw tool results \
 (the only trustworthy data) and the draft answer. These numbers in the draft were not found in the data: {bad}.
 Rewrite the answer so every fact and number comes from the tool results (simple sums or differences of them are fine). \
@@ -423,11 +424,14 @@ class Agent:
     def tools_for(self, skills: list[str]) -> list[dict]:
         return [t.schema() for t in REGISTRY.values() if t.skill in skills]
 
+    @property
+    def pending_question(self) -> str | None:
+        """The question waiting for a team id, if the last answer asked for one."""
+        return self._pending_question
+
     def _ask_team_id(self, question: str) -> Answer:
         self._pending_question = question
-        screenshot_note = (
-            "Your screenshot shows your squad, but not your points or rank history. " if self._squad() else ""
-        )
+        screenshot_note = f"{SCREENSHOT_NO_HISTORY} " if self._squad() else ""
         return Answer(
             f"{screenshot_note}What's your FPL team ID? {account.TEAM_ID_HELP}\n\n"
             "Enter the number or paste your Points URL to continue, or type `skip` to cancel. "
@@ -445,7 +449,9 @@ class Agent:
     def read_screenshot(self, image: bytes) -> dict:
         """Read the user's squad from a screenshot and use it for 'my team' questions without a team id.
 
-        Raises screenshot.ScreenshotError (a message for the user) or ProviderError."""
+        A question waiting for a team id stops waiting; ask it again (``pending_question`` before
+        this call) to answer it from the squad. Raises screenshot.ScreenshotError (a message for the
+        user) or ProviderError."""
         self.on_event("tool_start", {"name": "read_screenshot", "args": {}})
         ok = False
         try:
@@ -454,6 +460,7 @@ class Agent:
         finally:
             self.on_event("tool_end", {"name": "read_screenshot", "ok": ok, "chars": 0, "preview": ""})
         self.ctx.squad = snap
+        self._pending_question = None
         return snap
 
     def ask(self, question: str, stream: bool = False) -> Answer:

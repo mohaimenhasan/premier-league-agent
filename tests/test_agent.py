@@ -351,3 +351,16 @@ def test_a_screenshot_squad_answers_my_team_questions_but_not_history(monkeypatc
 
     data._events[16]["is_next"], data._events[17]["is_next"] = False, True  # the GW17 deadline passes
     assert agent.ask("Rate my team").needs_team_id and agent.ctx.squad is None
+
+
+def test_reading_a_screenshot_ends_the_wait_for_a_team_id(monkeypatch, data):
+    agent, _ = make_agent(FakeProvider([]), monkeypatch=monkeypatch)
+    agent.data = data
+    agent.ctx.team_id = agent.ctx.squad = None
+    assert agent.ask("Who should I captain?").needs_team_id
+    assert agent.pending_question == "Who should I captain?"
+
+    squad = {"picks": [{"element": 1}], "valid_for_gameweek": 17}
+    monkeypatch.setattr(agent_mod.screenshot, "read", lambda provider, data, image: squad)
+    assert agent.read_screenshot(b"png") is squad
+    assert agent.pending_question is None and agent.ctx.squad is squad
