@@ -53,3 +53,32 @@ def test_absence_mask_drops_injury_spells_but_not_benchings():
     assert pj._absence_mask(rows([90, 90, 0, 0]), "i") == [False, False, True, True]
     # fit but not playing lately: trailing zeros kept (dropped from the team)
     assert pj._absence_mask(rows([90, 90, 0, 0]), "a") == [False, False, False, False]
+
+
+def test_model_is_built_once_per_horizon_when_chats_ask_at_the_same_time(monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    builds = []
+
+    def slow_build(data, horizon):
+        builds.append(horizon)
+        time.sleep(0.05)
+        return SimpleNamespace(horizon=horizon)
+
+    monkeypatch.setattr(pj, "build", slow_build)
+    monkeypatch.setattr(pj, "_CACHE", {})
+    fetched = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    data = SimpleNamespace(bootstrap_meta=lambda: SimpleNamespace(fetched_at=fetched))
+    results = []
+    threads = [
+        threading.Thread(target=lambda h=h: results.append(pj.get_model(data, h))) for h in [5] * 6 + [3] * 2
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(builds) == [3, 5] and len(results) == 8
+    assert len({id(m) for m in results if m.horizon == 5}) == 1
+    assert pj.get_model(data, 3).horizon == 3 and len(builds) == 2

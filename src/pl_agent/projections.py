@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -501,12 +502,20 @@ def score_player(model: Model, p: dict, scoring: dict) -> dict:
 
 
 _CACHE: dict[tuple, Model] = {}
+_CACHE_LOCK = threading.Lock()
 
 
 def get_model(data: Data, horizon: int = 5) -> Model:
-    """Build the model once per bootstrap refresh (FPL data changes at most every 5 minutes)."""
+    """Build the model once per bootstrap refresh (FPL data changes at most every 5 minutes).
+
+    Thread-safe, so one process can serve several chats: a build happens once and older
+    refreshes are dropped while other horizons are kept."""
     key = (id(data), horizon, data.bootstrap_meta().fetched_at.isoformat())
-    if key not in _CACHE:
-        _CACHE.clear()
-        _CACHE[key] = build(data, horizon)
-    return _CACHE[key]
+    with _CACHE_LOCK:
+        model = _CACHE.get(key)
+        if model is None:
+            model = build(data, horizon)
+            for old in [k for k in _CACHE if k[:1] + k[2:] != key[:1] + key[2:]]:
+                del _CACHE[old]
+            _CACHE[key] = model
+    return model

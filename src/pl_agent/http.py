@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -69,13 +70,17 @@ class HttpCache:
             return None
 
     def _write(self, f: Fetched) -> None:
+        # A unique temporary name lets several threads refresh the same URL at once.
         p = self._path(f.url)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({"url": f.url, "fetched_at": f.fetched_at.isoformat(), "data": f.data}),
-            encoding="utf-8",
-        )
-        tmp.replace(p)
+        tmp = p.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(
+                json.dumps({"url": f.url, "fetched_at": f.fetched_at.isoformat(), "data": f.data}),
+                encoding="utf-8",
+            )
+            tmp.replace(p)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def get(self, url: str, ttl: float, allow_stale_on_error: bool = True) -> Fetched:
         cached = self._read(url)
@@ -88,7 +93,10 @@ class HttpCache:
                 return cached
             raise
         f = Fetched(data, url, datetime.now(timezone.utc), False)
-        self._write(f)
+        try:
+            self._write(f)
+        except OSError:  # the cache is an optimisation; a failed write must not fail the request
+            pass
         return f
 
     def _fetch(self, url: str, attempts: int = 4) -> Any:
