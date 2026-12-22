@@ -34,6 +34,7 @@ HELP_CHAT = """Ask anything about the Premier League or FPL. Examples:
   should I sell Havertz?   |   when should I use my chips?   |   how has my team done lately?
   Arsenal's next 3 fixtures   |   league table   |   live scores   |   who's injured at Chelsea?
 Quick reports: /transfers  /chips  /history  /table (paste your FPL team ID or Points URL when asked)
+No team ID? /screenshot <file> reads your squad from a screenshot of your FPL team.
 Type / for all commands, or /login to change provider or model."""
 
 CHAT_COMMANDS = {
@@ -43,6 +44,7 @@ CHAT_COMMANDS = {
     "/history": "Show your last eight FPL gameweeks",
     "/transfers": "Suggest transfers for your FPL team, with the evidence",
     "/chips": "Plan your FPL chips",
+    "/screenshot": "Read your FPL squad from a screenshot file",
     "/tools": "List football tools",
     "/reset": "Clear this conversation",
     "/help": "Show example questions",
@@ -141,7 +143,8 @@ class Printer:
         elif kind == "tool_end":
             self._stop()
             if not p["ok"]:
-                self.c.print(f"[yellow]    {p['preview'][:160]}[/]")
+                if p["preview"]:
+                    self.c.print(f"[yellow]    {p['preview'][:160]}[/]")
             elif self.verbose:
                 self.c.print(f"[dim]    {p['chars']} chars[/]")
         elif kind == "token":
@@ -230,12 +233,22 @@ def cmd_chat(s: Settings, args) -> int:
     while True:
         try:
             q = read().strip()
+            if q.lower().startswith("/screenshot ") or q.lower() == "/screenshot":
+                file = q[len("/screenshot") :].strip() or c.input("Screenshot file (drag it here): ").strip()
+                if file:
+                    _read_screenshot(c, s, agent, file)
+                continue
             if q.startswith("/"):
                 q = q.lower()
                 if q not in CHAT_COMMANDS:
                     if q != "/":
                         c.print("Unknown command. Choose one below.")
                     q = _command_menu(c)
+                if q == "/screenshot":
+                    file = c.input("Screenshot file (drag it here): ").strip()
+                    if file:
+                        _read_screenshot(c, s, agent, file)
+                    continue
         except (EOFError, KeyboardInterrupt):
             c.print()
             return 0
@@ -297,6 +310,12 @@ def cmd_ask(s: Settings, args) -> int:
 
     question = " ".join(args.question)
     retry = f"{TEAM_ID_HELP} Run `pl-agent connect --team-id <id>` and repeat your question."
+
+    def retry_for(agent) -> str:
+        if agent.ctx.squad:
+            return f"Your screenshot shows your squad, but not your points or rank history. {retry}"
+        return f"{retry} Or read your squad from a screenshot: `pl-agent connect --screenshot team.png`."
+
     if args.json:
         agent = Agent(s, _data(s))
         try:
@@ -307,7 +326,7 @@ def cmd_ask(s: Settings, args) -> int:
         print(
             json.dumps(
                 {
-                    "answer": retry if a.needs_team_id else a.text,
+                    "answer": retry_for(agent) if a.needs_team_id else a.text,
                     **({"needs_team_id": True} if a.needs_team_id else {}),
                     "tools": a.tools_used,
                     "unsupported_numbers": a.unsupported_numbers,
@@ -328,7 +347,7 @@ def cmd_ask(s: Settings, args) -> int:
         while a.needs_team_id:
             printer.done()
             if not _interactive():
-                print(retry)
+                print(retry_for(agent))
                 return 0
             _render(c, a, printer.streamed)
             printer.streamed = False
@@ -578,7 +597,7 @@ def cmd_doctor(s: Settings, args) -> int:
 
 
 def cmd_connect(s: Settings, args) -> int:
-    from pl_agent import account
+    from pl_agent import account, screenshot
 
     c = _console()
     d = _data(s)
@@ -587,10 +606,18 @@ def cmd_connect(s: Settings, args) -> int:
         return 0
     if args.forget:
         removed = account.forget(s.cache_dir)
+        shot = screenshot.forget(s.cache_dir)
         if s.team_id:
             s.save({"team_id": 0})
-        c.print("Forgot your team id" + (" and imported my-team data." if removed else "."))
+        extra = [
+            what for what, done in (("imported my-team data", removed), ("screenshot squad", shot)) if done
+        ]
+        c.print("Forgot your team id" + (f" and {' and '.join(extra)}." if extra else "."))
         return 0
+    if args.screenshot:
+        from pl_agent.agent import Agent
+
+        return 0 if _read_screenshot(c, s, Agent(s, d, on_event=Printer(c)), args.screenshot) else 1
     team_id = args.team_id or s.team_id
     if args.team_id:
         try:
@@ -635,6 +662,7 @@ def cmd_connect(s: Settings, args) -> int:
         return 0
     if not args.team_id:
         snap = account.load(s.cache_dir, d)
+        shot = screenshot.load(s.cache_dir, d)
         c.print(f"Team id: {s.team_id or 'not set'}")
         c.print(
             "my-team data: "
@@ -645,10 +673,49 @@ def cmd_connect(s: Settings, args) -> int:
             )
         )
         c.print(
+            "Screenshot squad: "
+            + (f"read {shot['read_at']} (valid for GW{shot['valid_for_gameweek']})" if shot else "none")
+        )
+        c.print(
             "\n[bold]Connect:[/] pl-agent connect --team-id <id>\n"
+            "[bold]Or read your squad from a screenshot:[/] pl-agent connect --screenshot team.png\n"
             "[bold]Exact data (selling prices, free transfers, chips):[/] pl-agent connect --how"
         )
     return 0
+
+
+def _read_screenshot(c, s: Settings, agent, file: str) -> bool:
+    """Read a squad from a screenshot file, save it for later chats and show what was read."""
+    from rich.markdown import Markdown
+
+    from pl_agent import screenshot
+    from pl_agent.providers import ProviderError
+
+    file = file.strip().strip("\"'")
+    try:
+        image = Path(file).expanduser().read_bytes()
+    except OSError as e:
+        c.print(f"[red]Couldn't open {file}:[/] {e.strerror or e}")
+        return False
+    try:
+        snap = agent.read_screenshot(image)
+    except screenshot.ScreenshotError as e:
+        c.print(f"[red]{e}[/]")
+        return False
+    except ProviderError as e:
+        c.print(f"[red]Model error:[/] {e}\n[dim]Reading screenshots needs a model that accepts images.[/]")
+        return False
+    finally:
+        if callable(getattr(agent.on_event, "done", None)):
+            agent.on_event.done()
+    screenshot.save(s.cache_dir, snap)
+    c.print(Markdown(screenshot.describe(snap, agent.data)))
+    if s.team_id:
+        c.print(
+            f"[dim]Your team id {s.team_id} is set, so 'my team' questions use it instead. "
+            "Run `pl-agent connect --forget` to use the screenshot.[/]"
+        )
+    return True
 
 
 def cmd_config(s: Settings, args) -> int:
@@ -757,7 +824,10 @@ def build_parser() -> argparse.ArgumentParser:
     cn.add_argument("--import", dest="import_file", help="my-team JSON exported from your signed-in browser")
     cn.add_argument("--paste", action="store_true", help="paste the my-team JSON on stdin")
     cn.add_argument("--how", action="store_true", help="show how to export my-team data")
-    cn.add_argument("--forget", action="store_true", help="remove saved team id and imported data")
+    cn.add_argument(
+        "--forget", action="store_true", help="remove your saved team id, imported data and screenshot"
+    )
+    cn.add_argument("--screenshot", help="read your squad from a screenshot of your FPL team (PNG or JPEG)")
 
     cf = sub.add_parser("config", help="show or edit settings")
     cf.add_argument("action", nargs="?", default="show", choices=["show", "path", "init", "set"])

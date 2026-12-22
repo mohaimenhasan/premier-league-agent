@@ -30,11 +30,12 @@ answer (+ which tools ran, unsupported numbers, reviewer)
 | `projections.py` | Expected-points model ([MODEL.md](MODEL.md)) |
 | `optimizer.py` | MILP for transfers, captain, bench; best XI; selling prices; free-transfer history |
 | `advice.py` | Evidence for transfer and chip advice: fixtures, last-5 form, set pieces, prices, risks, one-for-one swaps and the one-chip-per-gameweek schedule |
-| `providers.py` | OpenAI-compatible chat (streaming tool-call deltas) and native Ollama (`num_ctx`, thinking off). Picks up tool calls that small models write as text |
+| `providers.py` | OpenAI-compatible chat (streaming tool-call deltas) and native Ollama (`num_ctx`, thinking off). Picks up tool calls that small models write as text. Sends pictures in each API's own format |
 | `router.py`, `prompts.py` | Keep the prompt small: about 600–1,750 tokens including tool schemas |
 | `agent.py` | The loop, tool-output trimming, repeat-call cache, number verifier, reviewer pass, and direct reports (`/table`, `/history`, `/transfers`, `/chips`) rendered without the model |
 | `mcp_server.py` | MCP over stdio (JSON-RPC), dependency-free |
 | `account.py` | Your FPL account without a login: the saved team id plus an optional my-team import (exact selling prices, free transfers, chips), stored locally and dropped after the next deadline |
+| `screenshot.py` | A squad read from a screenshot: one model call reads names, clubs, positions, captain and bench as JSON; the names are matched to FPL players here (name, cut-off prefix, club, position) and checked as a legal squad. Squad tools use it when there's no team id |
 | `checker.py` | Data-accuracy checks, snapshots, diffs, markdown report |
 | `backtest.py` | Point-in-time model rebuild and scoring |
 | `cli.py` | `chat`, `ask`, `login`, `logout`, `tool`, `tools`, `mcp`, `check`, `backtest`, `connect`, `doctor`, `config` |

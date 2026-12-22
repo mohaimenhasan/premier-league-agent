@@ -14,7 +14,7 @@ Arsenal's next 3 fixtures (as of 21 Dec 2026 01:45 UTC):
 ```
 
 - **Live football data.** Reading public stats from FPL and premierleague.com (Opta) needs no API key.
-- **Your team, safely.** Save your FPL team id, and optionally import your exact selling prices and free transfers from your own browser. No password, ever.
+- **Your team, safely.** Save your FPL team id, or send a screenshot of your team, and optionally import your exact selling prices and free transfers from your own browser. No password, ever.
 - **Pick your AI.** Use your own key for OpenAI, Claude, Gemini, Azure OpenAI, OpenRouter, Groq and more, run Ollama locally without a key, or bring any OpenAI-compatible address.
 - **Real maths.** Expected points come from a component model (minutes, xG/xA, clean-sheet odds, bonus, defensive contributions). Transfers, captain, bench and chips come from a mixed-integer solver. The language model never does the maths.
 - **Checked accuracy.** Every number in an answer is checked against the data the tools returned. A daily job cross-checks the two official sources and diffs the data day to day. See [Accuracy](#accuracy).
@@ -75,6 +75,18 @@ You can also include `team ID 1234567` in a question. Interactive `pl-agent ask`
 
 With only the team id, the agent sees what FPL shows publicly: your squad at the last deadline, history, chips used and mini-leagues. Free transfers are worked out from your history, and selling prices are estimated with FPL's 50% sell-on rule.
 
+**No team ID? Use a screenshot.** Take a screenshot of your **Pick Team**, **Points** or **Transfers** page (website or app) showing all 15 players, then:
+
+```
+$ pl-agent connect --screenshot team.png
+Got your squad from the screenshot.
+ • Starting XI: Verbruggen, Van Hecke, Gabriel, De Cuyper, Iwobi (V), Groß, Tavernier, B.Fernandes, Haaland (C), Havertz, Calvert-Lewin
+ • Bench: Kinsky, McAteer, Rodon, O'Nien
+I couldn't see your money in the bank or free transfers, so I'll assume £0.0m and 1 free transfer. ...
+```
+
+In chat, type `/screenshot team.png` (or drag the file in after `/screenshot`). The model reads the names, clubs, captain and bench; the agent matches them to FPL's player list itself and checks it's a legal squad (15 players, 2/5/5/3, at most 3 per club). `/transfers`, `/chips`, captain picks and squad reviews then work without a team ID. History and rank still need the ID, because a screenshot doesn't show it. The Transfers page also shows your bank, free transfers and selling prices; from other pages they're assumed (say yours in the question, like "transfers, I have 2 free transfers and £1.5m"). This needs a model that reads images (GPT-4o or newer, Gemini, Claude, or a vision model in Ollama such as `qwen2.5vl`). A saved team ID takes priority. The squad is kept on your computer until the next deadline.
+
 **Exact data (optional, about a minute per gameweek).** Selling prices, free transfers, chips left and transfers you've made since the deadline are only shown to you, when you're signed in. FPL has no login for third-party apps, so this tool never asks for your password or holds a login token. Instead, you copy that one response from your own browser:
 
 1. Sign in at fantasy.premierleague.com and open **Pick Team**.
@@ -87,7 +99,7 @@ $ pl-agent connect --import my-team.json
 Imported exact team data for GW17: bank £1.5m, free transfers 1, chips available: bboost.
 ```
 
-The file stays on your computer and is ignored once the next deadline passes. Every team answer says whether it used your exact data or public estimates. `pl-agent connect` shows the status, `pl-agent connect --how` repeats these steps, and `pl-agent connect --forget` removes everything.
+The file stays on your computer and is ignored once the next deadline passes. Every team answer says whether it used your exact data or public estimates. `pl-agent connect` shows the status, `pl-agent connect --how` repeats these steps, and `pl-agent connect --forget` removes everything, including a screenshot squad.
 
 ## Pick a model
 

@@ -31,6 +31,7 @@ class Ctx:
     data: Data
     team_id: int | None = None  # saved with `pl-agent connect`
     account: dict | None = None  # imported my-team snapshot (see account.py)
+    squad: dict | None = None  # squad read from a screenshot (see screenshot.py), used without a team id
 
 
 @dataclass
@@ -46,6 +47,8 @@ class Tool:
     user_only: list[str] = field(default_factory=list)
     # numeric params where 0 is a real value (otherwise 0 means "not given")
     zero_ok: list[str] = field(default_factory=list)
+    # works from a screenshot squad when there's no team id
+    squad_ok: bool = False
 
     def schema(self) -> dict:
         return {
@@ -82,6 +85,8 @@ class Tool:
         if "team_id" in self.params and "team_id" not in clean and getattr(ctx, "team_id", None):
             clean["team_id"] = ctx.team_id
         missing = [r for r in self.required if r not in clean]
+        if "team_id" in missing and self.squad_ok and getattr(ctx, "squad", None):
+            missing.remove("team_id")
         if missing:
             hint = ""
             if "team_id" in missing:
@@ -115,6 +120,7 @@ def tool(
     sources: list[str] | None = None,
     user_only: list[str] | None = None,
     zero_ok: list[str] | None = None,
+    squad_ok: bool = False,
 ):
     def deco(fn):
         REGISTRY[name] = Tool(
@@ -127,6 +133,7 @@ def tool(
             sources or [],
             user_only or [],
             zero_ok or [],
+            squad_ok,
         )
         return fn
 

@@ -8,10 +8,13 @@ Messages and tool calls use the OpenAI chat format internally.
 * Ollama's native ``/api/chat``, used automatically when the base URL points at
   Ollama. It lets us set the context window (``num_ctx``; Ollama's default is
   small) and switch off "thinking", which is very slow on CPU-only machines.
+
+A user message may hold a picture (see ``image_message``); each API gets it in its own format.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import uuid
@@ -429,9 +432,26 @@ def _responses_input(messages: list[dict]) -> list[dict]:
             items.append(
                 {"type": "function_call_output", "call_id": m["tool_call_id"], "output": m["content"]}
             )
+        elif isinstance(m["content"], list):
+            items.append({"role": m["role"], "content": [_responses_part(p) for p in m["content"]]})
         else:
             items.append({"role": m["role"], "content": m["content"]})
     return items
+
+
+def _responses_part(part: dict) -> dict:
+    if part.get("type") == "image_url":
+        return {"type": "input_image", "image_url": part["image_url"]["url"]}
+    return {"type": "input_text", "text": part.get("text", "")}
+
+
+def image_message(text: str, image: bytes, mime: str) -> dict:
+    """A user message with one picture, in the OpenAI chat format every provider here accepts."""
+    url = f"data:{mime};base64,{base64.b64encode(image).decode()}"
+    return {
+        "role": "user",
+        "content": [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": url}}],
+    }
 
 
 def _from_response(data: dict) -> Reply:
@@ -455,7 +475,13 @@ def _id() -> str:
 
 
 def _to_ollama(m: dict) -> dict:
-    out = {"role": m["role"], "content": m.get("content") or ""}
+    content = m.get("content") or ""
+    out = {"role": m["role"], "content": content}
+    if isinstance(content, list):
+        out["content"] = "\n".join(p.get("text", "") for p in content if p.get("type") == "text")
+        out["images"] = [
+            p["image_url"]["url"].partition("base64,")[2] for p in content if p.get("type") == "image_url"
+        ]
     if m.get("tool_calls"):
         out["tool_calls"] = [
             {

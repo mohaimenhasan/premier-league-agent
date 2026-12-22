@@ -15,7 +15,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from pl_agent import account
+from pl_agent import account, screenshot
 from pl_agent.config import Settings
 from pl_agent.http import HttpCache
 from pl_agent.prompts import system_prompt
@@ -369,12 +369,16 @@ def _chip_report(result: dict) -> str:
 
 
 def make_ctx(s: Settings, data) -> Ctx:
-    """Tool context with the user's saved team id and imported my-team data, if any."""
+    """Tool context with the user's saved team id, imported my-team data and screenshot squad, if any."""
     try:
         acc = account.load(s.cache_dir, data)
     except Exception:
         acc = None
-    return Ctx(data, team_id=s.team_id or None, account=acc)
+    try:
+        squad = screenshot.load(s.cache_dir, data)
+    except Exception:
+        squad = None
+    return Ctx(data, team_id=s.team_id or None, account=acc, squad=squad)
 
 
 class Agent:
@@ -421,13 +425,36 @@ class Agent:
 
     def _ask_team_id(self, question: str) -> Answer:
         self._pending_question = question
+        screenshot_note = (
+            "Your screenshot shows your squad, but not your points or rank history. " if self._squad() else ""
+        )
         return Answer(
-            f"What's your FPL team ID? {account.TEAM_ID_HELP}\n\n"
+            f"{screenshot_note}What's your FPL team ID? {account.TEAM_ID_HELP}\n\n"
             "Enter the number or paste your Points URL to continue, or type `skip` to cancel. "
             "To save it for future chats, run `pl-agent connect --team-id <id>`.",
             skills=["core", "fpl"],
             needs_team_id=True,
         )
+
+    def _squad(self) -> dict | None:
+        """The squad read from a screenshot, until the deadline after it was read."""
+        if self.ctx.squad and not screenshot.is_current(self.ctx.squad, self.data):
+            self.ctx.squad = None
+        return self.ctx.squad
+
+    def read_screenshot(self, image: bytes) -> dict:
+        """Read the user's squad from a screenshot and use it for 'my team' questions without a team id.
+
+        Raises screenshot.ScreenshotError (a message for the user) or ProviderError."""
+        self.on_event("tool_start", {"name": "read_screenshot", "args": {}})
+        ok = False
+        try:
+            snap = screenshot.read(self.provider, self.data, image)
+            ok = True
+        finally:
+            self.on_event("tool_end", {"name": "read_screenshot", "ok": ok, "chars": 0, "preview": ""})
+        self.ctx.squad = snap
+        return snap
 
     def ask(self, question: str, stream: bool = False) -> Answer:
         report = report_request(question)
@@ -457,14 +484,15 @@ class Agent:
 
         personal = bool(pending or report) or personal_fpl_question(question)
         team_id = supplied_id or self.ctx.team_id
-        if personal and not team_id:
+        squad = None if team_id else self._squad()
+        if personal and not team_id and (not squad or (report and report[0] == "fpl_history")):
             return self._ask_team_id(question)
         if personal and supplied_id and not self.ctx.team_id:
             self.ctx.team_id = supplied_id
 
         if report:
             name, args = report
-            return self._report(question, name, {**args, "team_id": team_id})
+            return self._report(question, name, {**args, **({"team_id": team_id} if team_id else {})})
 
         last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
         skills = route(question, last_user)
@@ -473,8 +501,11 @@ class Agent:
         tools = self.tools_for(skills)
         self.on_event("route", {"skills": skills, "tools": [t["function"]["name"] for t in tools]})
         exact = bool(self.ctx.account and self.ctx.account.get("team_id") == team_id)
+        squad_names = (
+            [self.data.players()[p["element"]]["web_name"] for p in squad["picks"]] if squad else None
+        )
         messages = [
-            {"role": "system", "content": system_prompt(self.data, team_id, exact)},
+            {"role": "system", "content": system_prompt(self.data, team_id, exact, squad_names)},
             *self.history[-6:],
         ]
         messages.append({"role": "user", "content": question})
@@ -495,6 +526,8 @@ class Agent:
                 if tool and "team_id" in tool.params:
                     if team_id:
                         call.arguments["team_id"] = team_id
+                    elif squad and tool.squad_ok:
+                        call.arguments.pop("team_id", None)
                     elif "team_id" in tool.required or (
                         call.name == "plan_transfers" and not call.arguments.get("wildcard")
                     ):

@@ -326,3 +326,28 @@ def test_unexpected_manager_tool_never_uses_a_guessed_id(monkeypatch):
     agent, calls = make_agent(provider, monkeypatch=monkeypatch)
     assert agent.ask("Look up this manager").needs_team_id
     assert not calls
+
+
+def test_a_screenshot_squad_answers_my_team_questions_but_not_history(monkeypatch, data):
+    provider = FakeProvider(
+        [Reply("", [ToolCall("a", "fpl_team", {"team_id": 1234567})]), Reply("Looks good")]
+    )
+    results = {"transfer_advice": {"error": "no data"}}
+    agent, calls = make_agent(provider, monkeypatch=monkeypatch, results=results)
+    agent.data = data
+    agent.ctx.team_id = None
+    agent.ctx.squad = {"picks": [{"element": 1}, {"element": 2}], "valid_for_gameweek": 17}
+
+    assert agent.ask("Rate my team").text == "Looks good"
+    system = provider.calls[0][0][0]["content"]
+    assert "screenshot of their FPL squad: Saka, Haaland" in system
+    assert calls[0] == ("fpl_team", {})  # the guessed id is dropped
+    agent.ask("What transfers should I make this week?")
+    assert calls[1] == ("transfer_advice", {})
+
+    history = agent.ask("How did I do over the past 8 weeks?")
+    assert history.needs_team_id and history.text.startswith("Your screenshot shows your squad, but not")
+    agent.ask("skip")
+
+    data._events[16]["is_next"], data._events[17]["is_next"] = False, True  # the GW17 deadline passes
+    assert agent.ask("Rate my team").needs_team_id and agent.ctx.squad is None

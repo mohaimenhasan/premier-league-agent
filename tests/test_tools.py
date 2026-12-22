@@ -137,3 +137,34 @@ def test_zero_for_optional_numbers_means_default():
     )
     t.run(None, {"max_price": 0, "limit": "0", "n": 0, "unknown": 1})
     assert seen == {"n": 0}
+
+
+def test_squad_tools_work_from_a_screenshot_without_a_team_id(data):
+    from dataclasses import replace
+
+    from pl_agent.tools import fpl
+
+    picks = [
+        {"element": pid, "position": i, "selling_price": 90 if pid == 1 else None}
+        for i, pid in enumerate([1, 2, 3], 1)
+    ]
+    ctx = Ctx(
+        data, squad={"picks": picks, "bank": None, "free_transfers": None, "read_at": "2026-12-22T03:00:00"}
+    )
+    st = fpl._team_state(ctx, None)
+    assert st["squad"] == [1, 2, 3] and st["selling"] == {1: 90, 2: 150, 3: 60}
+    assert (st["bank"], st["ft"], st["unlimited_transfers"]) == (0, 1, False)
+    assert st["source"].startswith("the user's screenshot of their squad (read 2026-12-22 03:00 UTC)")
+    assert "assumed £0.0m in the bank and 1 free transfer" in st["source"]
+    assert "selling prices are estimates" in st["source"]
+
+    def echo(ctx, **kw):
+        return {"args": kw}
+
+    assert replace(REGISTRY["transfer_advice"], fn=echo).run(ctx, {})["args"] == {}
+    with pytest.raises(ToolError, match="team_id"):
+        replace(REGISTRY["fpl_history"], fn=echo).run(ctx, {})  # history needs the real team
+    with pytest.raises(ToolError, match="team_id"):
+        replace(REGISTRY["transfer_advice"], fn=echo).run(Ctx(data), {})  # and without a screenshot
+    with pytest.raises(ToolError, match="team id"):
+        fpl._team_state(Ctx(data), None)

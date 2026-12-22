@@ -18,8 +18,11 @@ For questions about your own squad, enter your FPL team ID or paste your Points 
 
 ```sh
 pl-agent connect --team-id 1234567       # the number in your Points page URL
+pl-agent connect --screenshot team.png   # or: read your squad from a screenshot (no team ID needed)
 pl-agent connect --how                   # optional: import exact selling prices / free transfers
 ```
+
+In chat, `/screenshot team.png` does the same. Screenshots need a model that reads images.
 
 Use it from an MCP client:
 

@@ -688,12 +688,17 @@ def _selling_prices(ctx: Ctx, team_id: int, squad: list[int]) -> dict[int, int]:
     return out
 
 
-def _team_state(ctx: Ctx, team_id: int) -> dict:
+def _team_state(ctx: Ctx, team_id: int | None) -> dict:
     """Squad, selling prices, bank, free transfers and chips: exact from an imported my-team
-    snapshot when there is one for this team, otherwise estimated from public data."""
+    snapshot when there is one for this team, otherwise estimated from public data. Without a
+    team id, from a squad read from a screenshot."""
     d = ctx.data
     acc = ctx.account
     nxt = d.next_event()
+    if not team_id:
+        if ctx.squad:
+            return _screenshot_state(ctx)
+        raise ToolError(f"this needs the manager's team id. {account.TEAM_ID_HELP}")
     if acc and acc.get("team_id") == team_id:
         mt = acc["my_team"]
         ft = account.free_transfers(mt)
@@ -721,6 +726,39 @@ def _team_state(ctx: Ctx, team_id: int) -> dict:
         "history": hist,
         "source": "public data as of the last deadline: selling prices and free transfers are estimates and pending "
         "transfers aren't visible (run `pl-agent connect --import` for exact values)",
+    }
+
+
+def _screenshot_state(ctx: Ctx) -> dict:
+    snap = ctx.squad
+    players = ctx.data.players()
+    picks = snap["picks"]
+    selling = {}
+    for pk in picks:
+        p = players[pk["element"]]
+        estimate = opt.selling_price(p["now_cost"] - p["cost_change_start"], p["now_cost"])
+        selling[pk["element"]] = pk.get("selling_price") or estimate
+    bank, ft = snap.get("bank"), snap.get("free_transfers")
+    assumed = [
+        text for text, value in (("£0.0m in the bank", bank), ("1 free transfer", ft)) if value is None
+    ]
+    source = (
+        f"the user's screenshot of their squad (read {snap.get('read_at', '')[:16].replace('T', ' ')} UTC)"
+    )
+    if assumed:
+        source += f"; assumed {' and '.join(assumed)} because the screenshot doesn't show them"
+    if any(pk.get("selling_price") is None for pk in picks):
+        source += "; selling prices are estimates"
+    source += "; chips assumed unused. Points history and rank need the team id"
+    return {
+        "squad": [pk["element"] for pk in picks],
+        "picks": picks,
+        "selling": selling,
+        "bank": bank or 0,
+        "ft": 1 if ft is None else ft,
+        "unlimited_transfers": False,
+        "chips": _chip_windows(ctx, None),
+        "source": source,
     }
 
 
@@ -906,8 +944,11 @@ def _transfer_returns(ctx: Ctx, team_id: int, gws: list[int], stats: dict, chips
     {"team_id": {"type": "integer"}},
     ["team_id"],
     sources=[SRC],
+    squad_ok=True,
 )
-def fpl_team(ctx: Ctx, team_id: int) -> dict:
+def fpl_team(ctx: Ctx, team_id: int | None = None) -> dict:
+    if not team_id:
+        return _screenshot_team(ctx)
     d = ctx.data
     entry = d.fpl.entry(team_id).data
     hist = d.fpl.entry_history(team_id).data
@@ -942,6 +983,34 @@ def fpl_team(ctx: Ctx, team_id: int) -> dict:
         "team_value": (eh.get("value") or 0) / 10,
         "active_chip": picks.get("active_chip"),
         **_exact_or_estimate(ctx, team_id, hist, nxt),
+        "squad": squad,
+        "note": XP_NOTE,
+    }
+
+
+def _screenshot_team(ctx: Ctx) -> dict:
+    st = _team_state(ctx, None)
+    players, model = ctx.data.players(), _model(ctx)
+    bench_known = ctx.squad.get("bench_known")
+    squad = []
+    for pk in st["picks"]:
+        r = _row(ctx, players[pk["element"]], model)
+        r["role"] = (
+            "captain"
+            if pk.get("is_captain")
+            else "vice"
+            if pk.get("is_vice_captain")
+            else ("bench" if pk["position"] > 11 else "starter")
+            if bench_known
+            else "squad"
+        )
+        squad.append(r)
+    return {
+        "team_name": ctx.squad.get("team_name"),
+        "bank": st["bank"] / 10,
+        "free_transfers": st["ft"],
+        "chips_left": [f"{account_chip_name(c)} (until GW{b})" for c, (a, b) in st["chips"].items()],
+        "team_data": st["source"],
         "squad": squad,
         "note": XP_NOTE,
     }
@@ -1014,12 +1083,18 @@ def mini_league(ctx: Ctx, league_id: int) -> dict:
     "fpl",
     {"team_id": {"type": "integer"}, "limit": {"type": "integer"}},
     sources=[SRC],
+    squad_ok=True,
 )
 def captain_picks(ctx: Ctx, team_id: int | None = None, limit: int = 5) -> dict:
     d = ctx.data
     model = _model(ctx, 1)
     players = d.players()
-    pool = [pk["element"] for pk in _latest_picks(ctx, team_id)[1]["picks"]] if team_id else list(players)
+    if team_id:
+        pool = [pk["element"] for pk in _latest_picks(ctx, team_id)[1]["picks"]]
+    elif ctx.squad:
+        pool = [pk["element"] for pk in ctx.squad["picks"]]
+    else:
+        pool = list(players)
     ev = model.events[0] if model.events else None
     ranked = sorted(pool, key=lambda pid: model.xp.get(pid, {}).get("by_event", {}).get(ev, 0), reverse=True)
     rows = []
@@ -1187,6 +1262,7 @@ def _squad_review(
     sources=[SRC],
     user_only=["free_transfers", "bank"],
     zero_ok=["max_transfers_per_gw", "bank"],
+    squad_ok=True,
 )
 def plan_transfers(
     ctx: Ctx,
@@ -1210,7 +1286,8 @@ def plan_transfers(
     selling: dict[int, int] = {}
     bank_t = 1000
     ft = 1
-    if team_id:
+    has_team = bool(team_id or ctx.squad)
+    if has_team:
         st = _team_state(ctx, team_id)
         squad, selling, bank_t, ft = st["squad"], st["selling"], st["bank"], st["ft"]
         wildcard = wildcard or st["unlimited_transfers"]
@@ -1265,7 +1342,7 @@ def plan_transfers(
         "solver_status": plan.status,
         "free_transfers_used_for_plan": ft,
         "bank_start": bank_t / 10,
-        "team_data": st["source"] if team_id else "wildcard from £100m",
+        "team_data": st["source"] if has_team else "wildcard from £100m",
         "assumptions": "Prices fixed at today's; projections are estimates; future weeks are discounted by 10% "
         "per week; 1.5 points of value per unused free transfer at the end; -4 per extra transfer.",
     }
@@ -1313,10 +1390,11 @@ def plan_transfers(
     sources=[SRC],
     user_only=["free_transfers", "bank"],
     zero_ok=["bank"],
+    squad_ok=True,
 )
 def transfer_advice(
     ctx: Ctx,
-    team_id: int,
+    team_id: int | None = None,
     sell: str | None = None,
     position: str | None = None,
     max_price: float | None = None,
@@ -1463,6 +1541,7 @@ def _chip_windows(ctx: Ctx, history: dict | None) -> dict[str, tuple[int, int]]:
         "horizon": {"type": "integer", "description": "Gameweeks to look at (1-8, default 6)"},
     },
     sources=[SRC],
+    squad_ok=True,
 )
 def chip_advice(ctx: Ctx, team_id: int | None = None, horizon: int = 6) -> dict:
     d = ctx.data
@@ -1491,7 +1570,7 @@ def chip_advice(ctx: Ctx, team_id: int | None = None, horizon: int = 6) -> dict:
                 "teams_with_blank": sorted(teams[t]["short_name"] for t, n in counts.items() if n == 0),
             }
         )
-    if not team_id:
+    if not team_id and not ctx.squad:
         for w in weeks:
             ev = w["gameweek"]
             best = sorted(players, key=lambda pid: -xp.get(pid, {}).get(ev, 0.0))[:3]

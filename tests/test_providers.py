@@ -12,6 +12,7 @@ from pl_agent.providers import (
     _fallback,
     _to_ollama,
     azure_endpoint,
+    image_message,
     is_ollama,
 )
 
@@ -349,6 +350,41 @@ def test_tool_messages_convert_to_ollama_format():
     o = _to_ollama(m)
     assert o["tool_calls"][0]["function"]["arguments"] == {"team": "ARS"}
     assert _to_ollama({"role": "tool", "name": "fixtures", "content": "{}"})["tool_name"] == "fixtures"
+
+
+def test_a_picture_is_sent_in_each_apis_own_format():
+    message = image_message("Who is this?", b"\x89PNG\r\n\x1a\nfake", "image/png")
+    url = message["content"][1]["image_url"]["url"]
+    assert url == "data:image/png;base64,iVBORw0KGgpmYWtl"
+    bodies = {}
+
+    def handler(req):
+        bodies[req.url.path] = json.loads(req.content)
+        if req.url.path.endswith("/responses"):
+            return httpx.Response(200, json=azure_reply("ok"))
+        if req.url.path == "/api/chat":
+            return httpx.Response(200, json={"message": {"content": "ok"}, "done": True})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    for base_url in (
+        "https://res.openai.azure.com",
+        "http://localhost:11434/v1",
+        "https://api.example.com/v1",
+    ):
+        assert provider_with(handler, base_url).chat([message]).content == "ok"
+    assert bodies["/openai/v1/responses"]["input"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Who is this?"},
+                {"type": "input_image", "image_url": url},
+            ],
+        }
+    ]
+    assert bodies["/api/chat"]["messages"] == [
+        {"role": "user", "content": "Who is this?", "images": ["iVBORw0KGgpmYWtl"]}
+    ]
+    assert bodies["/v1/chat/completions"]["messages"] == [message]
 
 
 def test_fallback_reads_tool_calls_written_as_text():

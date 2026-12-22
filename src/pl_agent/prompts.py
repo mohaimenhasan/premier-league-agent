@@ -29,7 +29,9 @@ Give the numbers. Say when data is provisional or "as of" a time if it matters (
 - Only answer Premier League / football questions. Politely decline anything else."""
 
 
-def system_prompt(data: Data | None, team_id: int | None = None, exact: bool = False) -> str:
+def system_prompt(
+    data: Data | None, team_id: int | None = None, exact: bool = False, squad: list[str] | None = None
+) -> str:
     now = datetime.now(timezone.utc)
     today = now.strftime("%a %d %b %Y, %H:%M UTC")
     season, gw_line = "unknown", "Gameweek info: call gameweek_info."
@@ -58,5 +60,12 @@ def system_prompt(data: Data | None, team_id: int | None = None, exact: bool = F
                 if exact
                 else "."
             )
+        )
+    elif squad:
+        out += (
+            f"\n- The user sent a screenshot of their FPL squad: {', '.join(squad)}. For 'my team' questions, call "
+            "fpl_team, transfer_advice, plan_transfers, chip_advice or captain_picks without a team_id; they use "
+            "this squad. Bank, free transfers and selling prices may be assumed, so say so. Points history and "
+            "rank need their team id."
         )
     return out
